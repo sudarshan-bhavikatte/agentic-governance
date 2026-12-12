@@ -38,7 +38,7 @@ class VerifyResponse(BaseModel):
 
 
 class ValidateResponse(BaseModel):
-    decision_id: str | None = None
+    decision_id: str
     verdict: Verdict
     allowed: bool
     matched_policy_ids: list[str] = Field(default_factory=list)
@@ -74,3 +74,4 @@ class DecisionRecord(BaseModel):
     matched_policy_ids: list[str]
     latency_ms: float
     mode: DecisionMode
+

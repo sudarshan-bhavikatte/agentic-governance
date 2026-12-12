@@ -4,11 +4,14 @@ import json
 import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any
+from typing import Any, Literal
 
 import cedarpy
+
+Verdict = Literal["ALLOW", "DENY"]
 
 _CEDAR_INT_MIN = -(1 << 63)
 _CEDAR_INT_MAX = (1 << 63) - 1
@@ -22,34 +25,51 @@ _EMPTY_POLICY_SET = cedarpy.PolicySet.from_json_str(
 
 @dataclass(frozen=True)
 class EvaluationOutcome:
-    verdict: str  # "ALLOW" | "DENY"
+    verdict: Verdict
     allowed: bool
     matched_policy_ids: list[str]
     latency_ms: float
     errors: list[str] = field(default_factory=list)
 
+    @classmethod
+    def deny(cls, latency_ms: float, errors: list[str], matched_policy_ids: list[str] | None = None) -> EvaluationOutcome:
+        return cls(
+            verdict="DENY",
+            allowed=False,
+            matched_policy_ids=matched_policy_ids or [],
+            latency_ms=latency_ms,
+            errors=errors,
+        )
 
-def validate_cedar_syntax(cedar_text: str) -> list[str]:
-    """Validate Cedar policy syntax and ensure at least one static policy exists."""
+
+def _parse_static_policies(cedar_text: str) -> dict[str, Any]:
+    """Parse Cedar policy text and enforce static-only, non-empty statements."""
     if not isinstance(cedar_text, str) or not cedar_text.strip():
-        return ["Policy cedar_text must be a non-empty string."]
+        raise ValueError("Policy cedar_text must be a non-empty string.")
     try:
         parsed = json.loads(cedarpy.policies_to_json_str(cedar_text))
     except Exception as exc:
-        return [f"Cedar syntax error: {exc}"]
+        raise ValueError(f"Cedar syntax error: {exc}") from exc
 
+    if parsed.get("templates"):
+        raise ValueError("Policy templates are not supported; use static permit/forbid policies.")
     static_policies = parsed.get("staticPolicies") or {}
-    templates = parsed.get("templates") or {}
-    errors: list[str] = []
-    if templates:
-        errors.append("Policy templates are not supported; use static permit/forbid policies.")
     if not static_policies:
-        errors.append("Policy must contain at least one permit or forbid statement.")
-    return errors
+        raise ValueError("Policy must contain at least one permit or forbid statement.")
+    return static_policies
+
+
+def validate_cedar_syntax(cedar_text: str) -> list[str]:
+    """Return a list of syntax/structure errors for Cedar policy text (empty if valid)."""
+    try:
+        _parse_static_policies(cedar_text)
+        return []
+    except ValueError as exc:
+        return [str(exc)]
 
 
 def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
-    """Compile a list of (policy_id, cedar_text) pairs into a single Cedar PolicySet.
+    """Compile (policy_id, cedar_text) pairs into a single Cedar PolicySet.
 
     Each statement is keyed by its DB policy_id (or '<policy_id>#<idx>' for multi-statement
     policies) so Cedar diagnostics map directly back to stored policy IDs.
@@ -59,11 +79,9 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
 
     merged_static: dict[str, Any] = {}
     for policy_id, cedar_text in policies:
-        parsed = json.loads(cedarpy.policies_to_json_str(cedar_text))
-        static_policies = parsed.get("staticPolicies") or {}
+        static_policies = _parse_static_policies(cedar_text)
         if len(static_policies) == 1:
-            stmt = next(iter(static_policies.values()))
-            merged_static[policy_id] = stmt
+            merged_static[policy_id] = next(iter(static_policies.values()))
         else:
             for idx, stmt in enumerate(static_policies.values()):
                 merged_static[f"{policy_id}#{idx}"] = stmt
@@ -72,7 +90,7 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
     return cedarpy.PolicySet.from_json_str(json.dumps(payload))
 
 
-def _normalize_value(value: Any, *, in_list: bool = False) -> Any:
+def _normalize_value(value: Any) -> Any:
     if isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -92,13 +110,11 @@ def _normalize_value(value: Any, *, in_list: bool = False) -> Any:
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return [_normalize_value(item, in_list=True) for item in value]
+        return [_normalize_value(item) for item in value]
     if isinstance(value, dict):
         return normalize_context(value)
     if value is None:
-        if in_list:
-            raise ValueError("Null values are not allowed inside Cedar sets/lists.")
-        return None
+        raise ValueError("Null values are not allowed inside Cedar sets/lists.")
     raise ValueError(f"Unsupported Cedar context value type: {type(value).__name__}")
 
 
@@ -124,23 +140,16 @@ def normalize_context(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def _extract_policy_ids(reasons: list[str]) -> list[str]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for reason in reasons:
-        base_id = reason.split("#", 1)[0]
-        if base_id not in seen:
-            seen.add(base_id)
-            ordered.append(base_id)
-    return ordered
+    return list(dict.fromkeys(reason.split("#", 1)[0] for reason in reasons))
 
 
 def evaluate_policy_set(
     policy_set: cedarpy.PolicySet,
     *,
-    principal: str,
-    action: str,
-    resource: str,
-    context: dict[str, Any],
+    principal: Any,
+    action: Any,
+    resource: Any,
+    context: Any,
 ) -> EvaluationOutcome:
     """Deterministically evaluate a request against a compiled Cedar PolicySet.
 
@@ -153,28 +162,19 @@ def evaluate_policy_set(
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Field '{field_name}' must be a non-empty Cedar entity string.")
 
-        norm_ctx = normalize_context(context)
         request = {
             "principal": principal,
             "action": action,
             "resource": resource,
-            "context": norm_ctx,
+            "context": normalize_context(context),
         }
         result = cedarpy.is_authorized(request, policy_set, [])
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         errors = list(result.diagnostics.errors)
         matched = _extract_policy_ids(list(result.diagnostics.reasons))
-
-        # Hard rule: fail closed on any Cedar evaluation error.
         if errors:
-            return EvaluationOutcome(
-                verdict="DENY",
-                allowed=False,
-                matched_policy_ids=matched,
-                latency_ms=elapsed_ms,
-                errors=errors,
-            )
+            return EvaluationOutcome.deny(elapsed_ms, errors, matched_policy_ids=matched)
 
         allowed = bool(result.allowed)
         return EvaluationOutcome(
@@ -182,17 +182,10 @@ def evaluate_policy_set(
             allowed=allowed,
             matched_policy_ids=matched,
             latency_ms=elapsed_ms,
-            errors=[],
         )
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return EvaluationOutcome(
-            verdict="DENY",
-            allowed=False,
-            matched_policy_ids=[],
-            latency_ms=elapsed_ms,
-            errors=[str(exc)],
-        )
+        return EvaluationOutcome.deny(elapsed_ms, [str(exc)])
 
 
 class ActivePolicyCache:
@@ -206,10 +199,8 @@ class ActivePolicyCache:
         with self._lock:
             self._policy_set = None
 
-    def get_or_compile(self, loader: Any) -> cedarpy.PolicySet:
+    def get_or_compile(self, loader: Callable[[], list[tuple[str, str]]]) -> cedarpy.PolicySet:
         with self._lock:
             if self._policy_set is None:
-                active = loader()
-                pairs = [(p["id"], p["cedar_text"]) for p in active]
-                self._policy_set = compile_policy_set(pairs)
+                self._policy_set = compile_policy_set(loader())
             return self._policy_set

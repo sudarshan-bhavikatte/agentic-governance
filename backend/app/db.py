@@ -133,6 +133,13 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_active_policy_sources(self) -> list[tuple[str, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, cedar_text FROM policies WHERE status = 'ACTIVE' ORDER BY created_at DESC"
+            ).fetchall()
+        return [(row["id"], row["cedar_text"]) for row in rows]
+
     def update_policy(
         self,
         policy_id: str,
@@ -140,7 +147,8 @@ class Database:
         name: str | None = None,
         source_doc: str | None = None,
         cedar_text: str | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any], bool] | None:
+        """Atomically update a policy. Returns (updated_policy, cache_invalidated) or None."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
             if row is None:
@@ -169,33 +177,73 @@ class Database:
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
-        return dict(updated)
+        invalidated = existing["status"] == "ACTIVE" and new_status != "ACTIVE"
+        return dict(updated), invalidated
 
-    def set_policy_status(self, policy_id: str, status: str) -> dict[str, Any] | None:
+    def mark_verified_if_unchanged(self, policy_id: str, expected_cedar_text: str) -> dict[str, Any] | None:
+        """Atomically transition DRAFT -> VERIFIED only if cedar_text has not changed."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
             if row is None:
                 return None
+            if row["cedar_text"] != expected_cedar_text:
+                raise ValueError("Policy cedar_text changed during verification; retry /verify.")
+            if row["status"] == "DRAFT":
+                now = _utc_now()
+                self._conn.execute(
+                    "UPDATE policies SET status = 'VERIFIED', updated_at = ? WHERE id = ?",
+                    (now, policy_id),
+                )
+                self._conn.commit()
+                row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
+        return dict(row)
 
+    def activate_policy(self, policy_id: str) -> tuple[dict[str, Any], bool] | None:
+        """Atomically transition VERIFIED -> ACTIVE. Raises ValueError if still DRAFT."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
+            if row is None:
+                return None
+            if row["status"] == "DRAFT":
+                raise ValueError("Policy must be VERIFIED before activation. Call /verify first.")
+            if row["status"] == "ACTIVE":
+                return dict(row), False
             now = _utc_now()
-            activated_at = now if status == "ACTIVE" else None
             self._conn.execute(
-                """
-                UPDATE policies
-                SET status = ?, updated_at = ?, activated_at = ?
-                WHERE id = ?
-                """,
-                (status, now, activated_at, policy_id),
+                "UPDATE policies SET status = 'ACTIVE', updated_at = ?, activated_at = ? WHERE id = ?",
+                (now, now, policy_id),
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
-        return dict(updated)
+        return dict(updated), True
 
-    def delete_policy(self, policy_id: str) -> bool:
+    def deactivate_policy(self, policy_id: str) -> tuple[dict[str, Any], bool] | None:
+        """Atomically transition ACTIVE -> VERIFIED."""
         with self._lock:
-            cursor = self._conn.execute("DELETE FROM policies WHERE id = ?", (policy_id,))
+            row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
+            if row is None:
+                return None
+            if row["status"] != "ACTIVE":
+                return dict(row), False
+            now = _utc_now()
+            self._conn.execute(
+                "UPDATE policies SET status = 'VERIFIED', updated_at = ?, activated_at = NULL WHERE id = ?",
+                (now, policy_id),
+            )
             self._conn.commit()
-            return cursor.rowcount > 0
+            updated = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
+        return dict(updated), True
+
+    def delete_policy(self, policy_id: str) -> tuple[bool, bool]:
+        """Atomically delete a policy. Returns (existed, was_active)."""
+        with self._lock:
+            row = self._conn.execute("SELECT status FROM policies WHERE id = ?", (policy_id,)).fetchone()
+            if row is None:
+                return False, False
+            was_active = row["status"] == "ACTIVE"
+            self._conn.execute("DELETE FROM policies WHERE id = ?", (policy_id,))
+            self._conn.commit()
+            return True, was_active
 
     # --- Append-only decisions ---
 
