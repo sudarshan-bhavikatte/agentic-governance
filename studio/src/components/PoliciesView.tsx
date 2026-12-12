@@ -55,34 +55,31 @@ export function PoliciesView() {
   const selected = policies.find((p) => p.id === selectedId) ?? null;
 
   useEffect(() => {
+    setVerifyResult(null);
+  }, [selected?.id]);
+
+  useEffect(() => {
     if (!selected) {
       setName("");
       setCedarText("");
       setSourceDoc("");
       setTests([]);
-      setVerifyResult(null);
       return;
     }
     setName(selected.name);
     setCedarText(selected.cedar_text);
     setSourceDoc(selected.source_doc);
-    setVerifyResult(null);
     api
       .listPolicyTests(selected.id)
       .then(setTests)
       .catch(() => setTests([]));
   }, [selected?.id, selected?.updated_at]);
 
-  async function handleCreateNew() {
+  async function runAction(fn: () => Promise<void>) {
     setBusy(true);
     setError(null);
     try {
-      const created = await api.createPolicy({
-        name: "New Policy",
-        cedar_text: STARTER_CEDAR,
-        source_doc: "",
-      });
-      await loadPolicies(created.id);
+      await fn();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -90,11 +87,19 @@ export function PoliciesView() {
     }
   }
 
-  async function handleSave() {
-    if (!selected) return;
-    setBusy(true);
-    setError(null);
-    try {
+  const handleCreateNew = () =>
+    runAction(async () => {
+      const created = await api.createPolicy({
+        name: "New Policy",
+        cedar_text: STARTER_CEDAR,
+        source_doc: "",
+      });
+      await loadPolicies(created.id);
+    });
+
+  const handleSave = () =>
+    runAction(async () => {
+      if (!selected) return;
       await api.updatePolicy(selected.id, {
         name,
         cedar_text: cedarText,
@@ -102,65 +107,37 @@ export function PoliciesView() {
       });
       setVerifyResult(null);
       await loadPolicies(selected.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
-  async function handleVerify() {
-    if (!selected) return;
-    setBusy(true);
-    setError(null);
-    try {
+  const handleVerify = () =>
+    runAction(async () => {
+      if (!selected) return;
       const res = await api.verifyPolicy(selected.id);
       setVerifyResult(res);
       await loadPolicies(selected.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
-  async function handleToggleActive() {
-    if (!selected) return;
-    setBusy(true);
-    setError(null);
-    try {
+  const handleToggleActive = () =>
+    runAction(async () => {
+      if (!selected) return;
       if (selected.status === "ACTIVE") {
         await api.deactivatePolicy(selected.id);
       } else {
         await api.activatePolicy(selected.id);
       }
       await loadPolicies(selected.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
-  async function handleDelete() {
-    if (!selected) return;
-    setBusy(true);
-    setError(null);
-    try {
+  const handleDelete = () =>
+    runAction(async () => {
+      if (!selected) return;
       await api.deletePolicy(selected.id);
       await loadPolicies();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
-  async function handleExtract(e: FormEvent) {
+  function handleExtract(e: FormEvent) {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
+    void runAction(async () => {
       const result = extractFile
         ? await api.extractFromFile(extractFile, extractName || undefined)
         : await api.extractFromText({
@@ -172,11 +149,7 @@ export function PoliciesView() {
       setExtractText("");
       setExtractFile(null);
       await loadPolicies(result.policy.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   const isDirty =
@@ -448,3 +421,4 @@ export function PoliciesView() {
     </div>
   );
 }
+

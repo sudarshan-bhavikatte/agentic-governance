@@ -114,11 +114,14 @@ export const api = {
 
   verifyPolicy: async (id: string): Promise<VerifyResult> => {
     const res = await fetch(`${API_BASE}/policies/${id}/verify`, { method: "POST" });
-    const data = (await res.json()) as VerifyResult;
+    const data = await res.json().catch(() => null);
     if (!res.ok && res.status !== 422) {
       throw new Error(`Verification request failed (HTTP ${res.status})`);
     }
-    return data;
+    if (!data || typeof data !== "object") {
+      throw new Error("Verification endpoint returned an invalid response.");
+    }
+    return data as VerifyResult;
   },
 
   activatePolicy: (id: string) => requestJson<Policy>(`/policies/${id}/activate`, { method: "POST" }),
@@ -171,3 +174,4 @@ export const api = {
     return requestJson<DecisionRecord[]>(qs ? `/decisions?${qs}` : "/decisions");
   },
 };
+
