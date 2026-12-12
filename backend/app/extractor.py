@@ -10,44 +10,58 @@ from typing import Any, Protocol
 import httpx
 from pypdf import PdfReader
 
+from app.compiler import StructuredRule, compile_rules_to_cedar
 from app.engine import parse_static_policies
 from app.models import PolicyTestCreate
 
-EXTRACTION_SYSTEM_PROMPT = """You convert plain-English agent governance policies into deterministic Cedar policies and unit test cases.
+EXTRACTION_SYSTEM_PROMPT = """You convert plain-English agent governance policies into structured JSON rules and unit test cases.
+Do NOT write raw Cedar code — output structured JSON rules and the backend compiler will generate Cedar deterministically.
 
 Return STRICT JSON only (no prose, no markdown outside JSON) matching this exact schema:
 {
   "name": "Short descriptive policy name",
-  "cedar_text": "permit(\\n  principal == Agent::\\"support-bot\\",\\n  action == Action::\\"process_refund\\",\\n  resource == Tool::\\"orders/process_refund\\"\\n) when {\\n  context.amount.lessThanOrEqual(decimal(\\"500.00\\"))\\n};",
+  "rules": [
+    {
+      "effect": "permit",
+      "principals": ["GM", "FD"],
+      "action": "save_reservation",
+      "resource": "Reservation",
+      "conditions": [
+        {"attribute": "amount", "operator": "lte", "value": 500.0, "join": "and"}
+      ]
+    }
+  ],
   "tests": [
     {
-      "description": "What this test checks",
-      "principal": "Agent::\\"support-bot\\"",
-      "action": "Action::\\"process_refund\\"",
-      "resource": "Tool::\\"orders/process_refund\\"",
-      "context": {"amount": 100.0},
+      "description": "GM saves reservation under limit",
+      "principal": "Agent::\\"GM\\"",
+      "action": "Action::\\"save_reservation\\"",
+      "resource": "Tool::\\"Reservation\\"",
+      "context": {"amount": 250.0},
       "expected_verdict": "ALLOW"
     },
     {
-      "description": "Deny over-limit refund",
-      "principal": "Agent::\\"support-bot\\"",
-      "action": "Action::\\"process_refund\\"",
-      "resource": "Tool::\\"orders/process_refund\\"",
-      "context": {"amount": 650.0},
+      "description": "Unauthorized role denied",
+      "principal": "Agent::\\"guest\\"",
+      "action": "Action::\\"save_reservation\\"",
+      "resource": "Tool::\\"Reservation\\"",
+      "context": {"amount": 250.0},
       "expected_verdict": "DENY"
     }
   ]
 }
 
-Strict Cedar Syntax Rules (MUST follow exactly):
-- Every statement MUST declare all three scope clauses: `principal`, `action`, and `resource` inside `permit(...)` or `forbid(...)`. Example: `permit(principal == Agent::"admin", action == Action::"update_price", resource == Tool::"products/update") when { context.price.greaterThan(decimal("0.00")) };`.
-- NEVER omit `principal`, `action`, or `resource`, and NEVER use `if` — Cedar uses `when { ... }` or `unless { ... }`, ending with `;`.
-- NEVER use `||` or `&&` inside the `permit(...)` or `forbid(...)` head! For multiple principals or resources, either write separate statements OR leave the head unconstrained (`principal,`) and put `principal == Agent::"A" || principal == Agent::"B"` inside `when { ... }`. For multiple actions, use `action in [Action::"a", Action::"b"]`.
-- Use ONLY entity types `Agent` (principal), `Action` (action), and `Tool` (resource).
-- Use static `permit`/`forbid` statements only (no templates).
-- For decimal/float amounts in Cedar conditions, use Cedar decimal methods: `.lessThan(...)`, `.lessThanOrEqual(...)`, `.greaterThan(...)`, `.greaterThanOrEqual(...)` with `decimal("0.00")`.
-- Do NOT write redundant `forbid` rules that contradict or shadow a `permit` unless explicitly required; Cedar is default-deny.
-- Include both ALLOW and DENY test cases whose `principal`, `action`, `resource`, and `context` match the generated Cedar policy.
+Rules:
+- `effect`: "permit" or "forbid". Cedar is default-deny, so only add a "forbid" rule for explicit prohibitions/exceptions (never duplicate a permit as an opposing forbid).
+- `principals`: list of agent/role IDs (e.g. ["support-bot"] or ["GM", "FD"]). Empty list [] means any principal.
+- `action`: single tool/action name (e.g. "process_refund"), or use `actions`: ["a", "b"] for multiple actions.
+- `resource`: target resource/tool name (e.g. "orders/process_refund" or "Reservation"). Empty/omitted means any resource.
+- `conditions`: list of typed comparisons on `context.<attribute>`:
+  - `attribute`: snake_case identifier (e.g. "amount", "price", "risk_tier").
+  - `operator`: one of "eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "not_contains", "between".
+  - `value`: number, string, boolean, or list (2 numbers for "between", list of scalars for "in"/"not_in").
+  - `join`: "and" (default) or "or".
+- `tests`: include both ALLOW and DENY test cases whose principal (`Agent::"..."`), action (`Action::"..."`), resource (`Tool::"..."`), and context keys match the rules.
 """
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
@@ -65,8 +79,23 @@ class ExtractorClient(Protocol):
         ...
 
 
+def _ensure_entity_uid(raw: Any, entity_type: str) -> Any:
+    """Normalize 'GM' -> 'Agent::\"GM\"' if LLM omitted the entity prefix in a test."""
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s or "::" in s:
+        return s
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{entity_type}::"{escaped}"'
+
+
 def parse_extraction_json(raw_text: str, fallback_name: str | None = None) -> ExtractionResult:
-    """Parse and validate LLM JSON output into an ExtractionResult."""
+    """Parse and validate LLM JSON output into an ExtractionResult.
+
+    Preferred format supplies structured `rules`, compiled deterministically into Cedar.
+    Also accepts raw `cedar_text` for direct/custom extractors.
+    """
     cleaned = raw_text.strip()
     fence_match = _FENCE_RE.match(cleaned)
     if fence_match:
@@ -84,9 +113,22 @@ def parse_extraction_json(raw_text: str, fallback_name: str | None = None) -> Ex
     if not isinstance(raw_name, str) or not raw_name.strip():
         raise ValueError("Extractor output missing non-empty 'name'.")
 
-    cedar_text = data.get("cedar_text")
-    if not isinstance(cedar_text, str) or not cedar_text.strip():
-        raise ValueError("Extractor output missing non-empty 'cedar_text'.")
+    raw_rules = data.get("rules")
+    if isinstance(raw_rules, list) and len(raw_rules) > 0:
+        structured_rules: list[StructuredRule] = []
+        for idx, item in enumerate(raw_rules):
+            if not isinstance(item, dict):
+                raise ValueError(f"Extractor rule at index {idx} must be a JSON object.")
+            try:
+                structured_rules.append(StructuredRule.model_validate(item))
+            except Exception as exc:
+                raise ValueError(f"Invalid extractor rule at index {idx}: {exc}") from exc
+        cedar_text = compile_rules_to_cedar(structured_rules)
+    else:
+        raw_cedar = data.get("cedar_text")
+        if not isinstance(raw_cedar, str) or not raw_cedar.strip():
+            raise ValueError("Extractor output missing non-empty 'rules' or 'cedar_text'.")
+        cedar_text = raw_cedar.strip()
 
     raw_tests = data.get("tests")
     if not isinstance(raw_tests, list) or len(raw_tests) == 0:
@@ -96,14 +138,20 @@ def parse_extraction_json(raw_text: str, fallback_name: str | None = None) -> Ex
     for idx, item in enumerate(raw_tests):
         if not isinstance(item, dict):
             raise ValueError(f"Extractor test at index {idx} must be a JSON object.")
+        normalized_item = {
+            **item,
+            "principal": _ensure_entity_uid(item.get("principal"), "Agent"),
+            "action": _ensure_entity_uid(item.get("action"), "Action"),
+            "resource": _ensure_entity_uid(item.get("resource"), "Tool"),
+        }
         try:
-            tests.append(PolicyTestCreate.model_validate(item))
+            tests.append(PolicyTestCreate.model_validate(normalized_item))
         except Exception as exc:
             raise ValueError(f"Invalid extractor test at index {idx}: {exc}") from exc
 
     return ExtractionResult(
         name=raw_name.strip()[:200],
-        cedar_text=cedar_text.strip(),
+        cedar_text=cedar_text,
         tests=tests,
     )
 
@@ -173,26 +221,25 @@ class OpenRouterExtractorClient:
             {"role": "user", "content": user_prompt},
         ]
         raw_content = self._chat(messages)
-        result = parse_extraction_json(raw_content, fallback_name=policy_name)
-
-        # One-shot deterministic Cedar syntax repair if LLM emitted invalid Cedar
         try:
+            result = parse_extraction_json(raw_content, fallback_name=policy_name)
             parse_static_policies(result.cedar_text)
             return result
-        except ValueError as syntax_err:
+        except ValueError as err:
             repair_messages = messages + [
                 {"role": "assistant", "content": raw_content},
                 {
                     "role": "user",
                     "content": (
-                        f"Your cedar_text failed Cedar syntax parsing with: {syntax_err}. "
-                        "Fix the Cedar syntax (remember: no ||/&& in permit/forbid head, use `when { ... }`) "
-                        "and return the complete valid JSON."
+                        f"Your output failed validation/compilation with: {err}. "
+                        "Fix the JSON rules/tests and return the complete valid JSON object."
                     ),
                 },
             ]
             repaired_raw = self._chat(repair_messages)
-            return parse_extraction_json(repaired_raw, fallback_name=policy_name)
+            repaired = parse_extraction_json(repaired_raw, fallback_name=policy_name)
+            parse_static_policies(repaired.cedar_text)
+            return repaired
 
 
 def default_extractor_from_env() -> ExtractorClient | None:
@@ -202,4 +249,3 @@ def default_extractor_from_env() -> ExtractorClient | None:
     model = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini"
     base_url = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
     return OpenRouterExtractorClient(api_key=api_key, model=model, base_url=base_url)
-

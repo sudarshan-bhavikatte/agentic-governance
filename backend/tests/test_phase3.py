@@ -373,3 +373,81 @@ def test_activate_gate_blocks_stale_verified_policy_on_new_conflict(tmp_path: Pa
         assert act_a.status_code == 422
         assert any("Shadowed permit" in c for c in act_a.json()["detail"]["conflicts"])
 
+
+def test_structured_rules_compile_multi_principal_and_decimal_conditions(tmp_path: Path) -> None:
+    structured_json = json.dumps(
+        {
+            "name": "Permit Save Reservation for GM and FD",
+            "rules": [
+                {
+                    "effect": "permit",
+                    "principals": ["GM", "FD"],
+                    "action": "save_reservation",
+                    "resource": "Reservation",
+                    "conditions": [
+                        {"attribute": "price", "operator": "gt", "value": 0},
+                        {"attribute": "channel", "operator": "in", "value": ["web", "desk"]},
+                    ],
+                }
+            ],
+            "tests": [
+                {
+                    "description": "GM saves valid reservation",
+                    "principal": "GM",
+                    "action": "save_reservation",
+                    "resource": "Reservation",
+                    "context": {"price": 150.0, "channel": "web"},
+                    "expected_verdict": "ALLOW",
+                },
+                {
+                    "description": "FD saves valid reservation with int price",
+                    "principal": 'Agent::"FD"',
+                    "action": 'Action::"save_reservation"',
+                    "resource": 'Tool::"Reservation"',
+                    "context": {"price": 200, "channel": "desk"},
+                    "expected_verdict": "ALLOW",
+                },
+                {
+                    "description": "Guest denied",
+                    "principal": "guest",
+                    "action": "save_reservation",
+                    "resource": "Reservation",
+                    "context": {"price": 150.0, "channel": "web"},
+                    "expected_verdict": "DENY",
+                },
+                {
+                    "description": "Zero price denied",
+                    "principal": "GM",
+                    "action": "save_reservation",
+                    "resource": "Reservation",
+                    "context": {"price": 0.0, "channel": "web"},
+                    "expected_verdict": "DENY",
+                },
+            ],
+        }
+    )
+
+    fake = FakeExtractorClient(structured_json)
+    app = create_app(db_path=tmp_path / "structured.db", extractor=fake)
+    with TestClient(app) as client:
+        ext = client.post(
+            "/extract",
+            json={"document_text": "GM and FD can save Reservation when price > 0 and channel is web or desk."},
+        )
+        assert ext.status_code == 201
+        pol = ext.json()["policy"]
+        assert "context has price" in pol["cedar_text"]
+        assert 'principal == Agent::"GM" || principal == Agent::"FD"' in pol["cedar_text"]
+
+        ver = client.post(f"/policies/{pol['id']}/verify")
+        assert ver.status_code == 200
+        vbody = ver.json()
+        assert vbody["verified"] is True
+        assert vbody["tests_run"] == 4
+        assert vbody["tests_passed"] == 4
+
+        act = client.post(f"/policies/{pol['id']}/activate")
+        assert act.status_code == 200
+        assert act.json()["status"] == "ACTIVE"
+
+
