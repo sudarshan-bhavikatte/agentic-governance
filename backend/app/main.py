@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -39,6 +40,7 @@ from app.models import (
     PolicyUpdate,
     SimulateRequest,
     SimulateResponse,
+    SymbolRegistry,
     ValidateResponse,
     Verdict,
     VerifyResponse,
@@ -49,13 +51,22 @@ from app.verifier import verify_policy_candidate
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MiB
 
 
-async def _read_extract_input(request: Request) -> tuple[str | None, str]:
-    """Read policy document text from JSON or multipart file upload (markdown/text/PDF)."""
+async def _read_extract_input(request: Request) -> tuple[str | None, str, SymbolRegistry | None]:
+    """Read policy document text and optional symbol_registry from JSON or multipart upload."""
     content_type = (request.headers.get("content-type") or "").lower()
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
         raw_name = form.get("name")
         name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        symbol_registry: SymbolRegistry | None = None
+        raw_reg = form.get("symbol_registry")
+        if isinstance(raw_reg, str) and raw_reg.strip():
+            try:
+                symbol_registry = SymbolRegistry.model_validate(json.loads(raw_reg))
+            except (ValueError, ValidationError) as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"Invalid symbol_registry JSON: {exc}"
+                ) from exc
         upload = form.get("file")
         if isinstance(upload, UploadFile):
             raw_bytes = await upload.read(MAX_UPLOAD_BYTES + 1)
@@ -65,7 +76,7 @@ async def _read_extract_input(request: Request) -> tuple[str | None, str]:
             is_pdf = filename.endswith(".pdf") or (upload.content_type or "").lower() == "application/pdf"
             if is_pdf:
                 try:
-                    return name, await asyncio.to_thread(extract_text_from_pdf, raw_bytes)
+                    return name, await asyncio.to_thread(extract_text_from_pdf, raw_bytes), symbol_registry
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
@@ -74,10 +85,10 @@ async def _read_extract_input(request: Request) -> tuple[str | None, str]:
                 raise HTTPException(status_code=422, detail="Uploaded file must be UTF-8 text or PDF.") from exc
             if not text:
                 raise HTTPException(status_code=422, detail="Uploaded policy document is empty.")
-            return name, text
+            return name, text, symbol_registry
         raw_doc = form.get("document_text")
         if isinstance(raw_doc, str) and raw_doc.strip():
-            return name, raw_doc.strip()
+            return name, raw_doc.strip(), symbol_registry
         raise HTTPException(status_code=422, detail="Provide 'file' or 'document_text' in multipart form.")
 
     try:
@@ -85,7 +96,7 @@ async def _read_extract_input(request: Request) -> tuple[str | None, str]:
         parsed = ExtractRequest.model_validate(body)
     except (ValueError, ValidationError) as exc:
         raise HTTPException(status_code=422, detail=f"Invalid extract request: {exc}") from exc
-    return parsed.name, parsed.document_text.strip()
+    return parsed.name, parsed.document_text.strip(), parsed.symbol_registry
 
 
 def create_app(
@@ -143,9 +154,14 @@ def create_app(
                 detail="LLM extractor is not configured. Set OPENROUTER_API_KEY.",
             )
 
-        name, document_text = await _read_extract_input(request)
+        name, document_text, symbol_registry = await _read_extract_input(request)
         try:
-            extracted = await asyncio.to_thread(active_extractor.extract, document_text, name)
+            if symbol_registry is not None:
+                extracted = await asyncio.to_thread(
+                    active_extractor.extract, document_text, name, symbol_registry
+                )
+            else:
+                extracted = await asyncio.to_thread(active_extractor.extract, document_text, name)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except httpx.HTTPError as exc:
@@ -157,7 +173,7 @@ def create_app(
             source_doc=document_text,
             tests=[t.model_dump() for t in extracted.tests],
         )
-        return {"policy": policy, "tests": tests}
+        return {"policy": policy, "tests": tests, "concept_map": extracted.concept_map}
 
     # --- Policy CRUD & Lifecycle ---
 
@@ -377,6 +393,7 @@ def create_app(
             matched_policy_ids=outcome.matched_policy_ids,
             latency_ms=outcome.latency_ms,
             mode=mode,
+            explanation=outcome.explanation,
         )
         return ValidateResponse(
             decision_id=rec["id"],
@@ -386,6 +403,7 @@ def create_app(
             latency_ms=rec["latency_ms"],
             mode=mode,
             errors=outcome.errors,
+            explanation=outcome.explanation,
         )
 
     # --- Dry-run Simulation (Never writes to decisions) ---
@@ -422,6 +440,7 @@ def create_app(
                 matched_policy_ids=[],
                 latency_ms=0.0,
                 errors=[str(exc)],
+                explanation=f"Denied (fail-closed): {exc}",
             )
 
         outcome = evaluate_policy_set(
@@ -437,6 +456,7 @@ def create_app(
             matched_policy_ids=outcome.matched_policy_ids,
             latency_ms=round(outcome.latency_ms, 4),
             errors=outcome.errors,
+            explanation=outcome.explanation,
         )
 
     # --- Append-only Audit Log Query ---

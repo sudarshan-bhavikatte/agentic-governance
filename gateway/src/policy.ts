@@ -18,6 +18,7 @@ export interface PolicyDecision {
   latency_ms: number;
   mode: GatewayMode;
   errors: string[];
+  explanation: string;
   source: DecisionSource;
 }
 
@@ -28,6 +29,7 @@ interface BackendValidateResponse {
   matched_policy_ids: unknown[];
   latency_ms: number;
   errors: unknown[];
+  explanation?: unknown;
 }
 
 function escapeCedarId(value: string): string {
@@ -65,6 +67,7 @@ export function failClosedDecision(
     latency_ms: 0,
     mode,
     errors: [error],
+    explanation: error,
     source,
   };
 }
@@ -131,6 +134,7 @@ export async function validateToolCall(
       latency_ms: parsed.latency_ms,
       mode: config.mode,
       errors: parsed.errors.map(String),
+      explanation: typeof parsed.explanation === "string" ? parsed.explanation : "",
       source: "policy",
     };
   } catch (err) {

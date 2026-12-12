@@ -13,6 +13,8 @@ Guidance for coding agents working in this repository.
 - **No unverified activation:** A policy cannot transition to `ACTIVE` without passing the pre-activation verifier (Cedar syntax/schema check, generated allow/deny test cases, and conflict / shadowed-`forbid` checks).
 - **Credential isolation:** Upstream MCP tool API keys live in the MCP Runtime Gateway only. The AI agent or MCP client must never receive raw upstream credentials.
 - **Append-only audit log:** Decision logs are append-only. `POST /simulate` is a dry run and must never write to the decision log.
+- **Anti-drift symbol grounding:** When a `SymbolRegistry` is supplied to policy extraction, every compiled principal, action, resource, and context attribute must match the registered allowlist; reject unregistered symbols deterministically before returning a draft.
+- **Deterministic denial explanations:** Plain-language denial explanations (`explanation`) must be generated deterministically from the compiled Cedar AST and request context — never via an LLM or RAG call on the `/validate` hot path.
 - **Keep scope tight:** Do not add multi-tenant orgs/RBAC, custom OAuth authorization servers, LLM billing/credits, vector databases, or multi-cloud storage.
 
 ## Architecture (3 components)

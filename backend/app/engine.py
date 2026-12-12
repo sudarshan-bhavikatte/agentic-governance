@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -20,9 +21,29 @@ _CEDAR_DEC_MIN = Decimal("-922337203685477.5808")
 _CEDAR_DEC_MAX = Decimal("922337203685477.5807")
 _CEDAR_DEC_QUANT = Decimal("0.0001")
 _DECIMAL_OPS = frozenset({"lessThan", "lessThanOrEqual", "greaterThan", "greaterThanOrEqual"})
+_DECIMAL_OP_SYMBOLS: dict[str, str] = {
+    "lessThan": "<",
+    "lessThanOrEqual": "<=",
+    "greaterThan": ">",
+    "greaterThanOrEqual": ">=",
+}
+_FORBIDDEN_CONTEXT_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _EMPTY_POLICY_SET = cedarpy.PolicySet.from_json_str(
     json.dumps({"templates": {}, "staticPolicies": {}, "templateLinks": []})
 )
+
+
+@dataclass(frozen=True)
+class StatementSummary:
+    key: str
+    policy_id: str
+    effect: str
+    principal: dict[str, Any]
+    action: dict[str, Any]
+    resource: dict[str, Any]
+    conditions_text: str
+    referenced_attrs: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -30,6 +51,7 @@ class CompiledPolicySet:
     policy_set: cedarpy.PolicySet
     decimal_attrs: frozenset[str] = frozenset()
     datetime_attrs: frozenset[str] = frozenset()
+    statements: dict[str, StatementSummary] = field(default_factory=dict)
 
 
 _EMPTY_COMPILED = CompiledPolicySet(policy_set=_EMPTY_POLICY_SET)
@@ -42,6 +64,7 @@ class EvaluationOutcome:
     matched_policy_ids: list[str]
     latency_ms: float
     errors: list[str] = field(default_factory=list)
+    explanation: str = ""
 
     @classmethod
     def deny(
@@ -49,13 +72,18 @@ class EvaluationOutcome:
         latency_ms: float,
         errors: list[str],
         matched_policy_ids: list[str] | None = None,
+        explanation: str = "",
     ) -> EvaluationOutcome:
+        resolved_explanation = explanation or (
+            f"Denied (fail-closed): {'; '.join(errors)}" if errors else "Denied."
+        )
         return cls(
             verdict="DENY",
             allowed=False,
             matched_policy_ids=matched_policy_ids or [],
             latency_ms=latency_ms,
             errors=errors,
+            explanation=resolved_explanation,
         )
 
 
@@ -125,6 +153,194 @@ def _collect_typed_attrs(node: Any, decimal_out: set[str], datetime_out: set[str
         _collect_typed_attrs(val, decimal_out, datetime_out)
 
 
+def _render_ast_expr(node: Any, attrs_out: list[str]) -> str:
+    """Deterministically render a Cedar JSON AST expression into concise plain text."""
+    if not isinstance(node, dict):
+        return str(node)
+    if "Value" in node:
+        val = node["Value"]
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, str):
+            return json.dumps(val)
+        return str(val)
+    if "Var" in node:
+        return str(node["Var"])
+    if "." in node and isinstance(node["."], dict):
+        dot = node["."]
+        if dot.get("left") == {"Var": "context"} and isinstance(dot.get("attr"), str):
+            attr = dot["attr"]
+            if attr not in attrs_out:
+                attrs_out.append(attr)
+            return attr
+        return f"{_render_ast_expr(dot.get('left'), attrs_out)}.{dot.get('attr')}"
+    if "has" in node and isinstance(node["has"], dict):
+        h = node["has"]
+        if h.get("left") == {"Var": "context"} and isinstance(h.get("attr"), str):
+            attr = h["attr"]
+            if attr not in attrs_out:
+                attrs_out.append(attr)
+            return f"has({attr})"
+        return f"has({_render_ast_expr(h.get('left'), attrs_out)}.{h.get('attr')})"
+    if "decimal" in node and isinstance(node["decimal"], list) and node["decimal"]:
+        first = node["decimal"][0]
+        if isinstance(first, dict) and "Value" in first:
+            return str(first["Value"])
+    if "datetime" in node and isinstance(node["datetime"], list) and node["datetime"]:
+        first = node["datetime"][0]
+        if isinstance(first, dict) and "Value" in first:
+            return str(first["Value"])
+    if "!" in node and isinstance(node["!"], dict):
+        return f"!({_render_ast_expr(node['!'].get('arg'), attrs_out)})"
+    if "&&" in node and isinstance(node["&&"], dict):
+        left = _render_ast_expr(node["&&"].get("left"), attrs_out)
+        right = _render_ast_expr(node["&&"].get("right"), attrs_out)
+        if left.startswith("has(") and left.endswith(")"):
+            return right
+        if right.startswith("has(") and right.endswith(")"):
+            return left
+        return f"{left} AND {right}"
+    if "||" in node and isinstance(node["||"], dict):
+        left = _render_ast_expr(node["||"].get("left"), attrs_out)
+        right = _render_ast_expr(node["||"].get("right"), attrs_out)
+        return f"({left} OR {right})"
+    for op, sym in _DECIMAL_OP_SYMBOLS.items():
+        if op in node and isinstance(node[op], list) and len(node[op]) == 2:
+            left = _render_ast_expr(node[op][0], attrs_out)
+            right = _render_ast_expr(node[op][1], attrs_out)
+            return f"{left} {sym} {right}"
+    for cmp_op in ("==", "!=", "<", "<=", ">", ">="):
+        if cmp_op in node and isinstance(node[cmp_op], dict):
+            left = _render_ast_expr(node[cmp_op].get("left"), attrs_out)
+            right = _render_ast_expr(node[cmp_op].get("right"), attrs_out)
+            return f"{left} {cmp_op} {right}"
+    if "like" in node and isinstance(node["like"], dict):
+        left = _render_ast_expr(node["like"].get("left"), attrs_out)
+        pattern_parts = node["like"].get("pattern") or []
+        pat = "".join(
+            "*" if p == "Wildcard" else str(p.get("Literal", ""))
+            for p in pattern_parts
+            if p == "Wildcard" or isinstance(p, dict)
+        )
+        return f'{left} like "{pat}"'
+    if "contains" in node and isinstance(node["contains"], dict):
+        left = _render_ast_expr(node["contains"].get("left"), attrs_out)
+        right = _render_ast_expr(node["contains"].get("right"), attrs_out)
+        return f"{right} in {left}"
+    if "Set" in node and isinstance(node["Set"], list):
+        return "[" + ", ".join(_render_ast_expr(el, attrs_out) for el in node["Set"]) + "]"
+    return json.dumps(node, sort_keys=True)
+
+
+def _summarize_statement(key: str, policy_id: str, stmt: dict[str, Any]) -> StatementSummary:
+    attrs: list[str] = []
+    parts: list[str] = []
+    for cond in stmt.get("conditions") or []:
+        if not isinstance(cond, dict):
+            continue
+        rendered = _render_ast_expr(cond.get("body"), attrs)
+        if cond.get("kind") == "unless":
+            rendered = f"unless ({rendered})"
+        parts.append(rendered)
+    return StatementSummary(
+        key=key,
+        policy_id=policy_id,
+        effect=str(stmt.get("effect", "")),
+        principal=stmt.get("principal") or {},
+        action=stmt.get("action") or {},
+        resource=stmt.get("resource") or {},
+        conditions_text=" AND ".join(parts),
+        referenced_attrs=tuple(attrs),
+    )
+
+
+def _format_entity_uid(ent: dict[str, Any]) -> str:
+    return f'{ent.get("type", "")}::"{ent.get("id", "")}"'
+
+
+def _slot_matches_uid(slot: dict[str, Any], uid: str) -> bool:
+    op = slot.get("op")
+    if op == "All":
+        return True
+    if op == "==" and isinstance(slot.get("entity"), dict):
+        return _format_entity_uid(slot["entity"]) == uid
+    if op == "in":
+        if isinstance(slot.get("entity"), dict):
+            return _format_entity_uid(slot["entity"]) == uid
+        if isinstance(slot.get("entities"), list):
+            return any(
+                isinstance(e, dict) and _format_entity_uid(e) == uid for e in slot["entities"]
+            )
+    return False
+
+
+def _format_context_snapshot(attrs: tuple[str, ...], raw_context: Any) -> str:
+    if not attrs or not isinstance(raw_context, dict):
+        return ""
+    pairs = [
+        f"{a}={json.dumps(raw_context[a])}" if a in raw_context else f"{a}=<missing>"
+        for a in attrs
+    ]
+    return ", ".join(pairs)
+
+
+def _explain_denial(
+    compiled: CompiledPolicySet,
+    *,
+    principal: str,
+    action: str,
+    resource: str,
+    raw_context: Any,
+    matched_reasons: list[str],
+) -> str:
+    """Deterministically back-translate a Cedar DENY verdict into a plain-language explanation."""
+    if matched_reasons:
+        details: list[str] = []
+        for reason_key in matched_reasons:
+            summary = compiled.statements.get(reason_key)
+            if summary is None:
+                details.append(f"forbid policy {reason_key}")
+                continue
+            ctx_snap = _format_context_snapshot(summary.referenced_attrs, raw_context)
+            if summary.conditions_text and ctx_snap:
+                details.append(
+                    f"forbid policy {summary.policy_id} (when {summary.conditions_text}; got {ctx_snap})"
+                )
+            elif summary.conditions_text:
+                details.append(f"forbid policy {summary.policy_id} (when {summary.conditions_text})")
+            else:
+                details.append(f"unconditional forbid policy {summary.policy_id}")
+        return "Denied by " + "; ".join(details) + "."
+
+    # Default-deny: find permit statements whose scope matched so we can cite the failed guard.
+    scope_matched_permits = [
+        s
+        for s in compiled.statements.values()
+        if s.effect == "permit"
+        and _slot_matches_uid(s.principal, principal)
+        and _slot_matches_uid(s.action, action)
+        and _slot_matches_uid(s.resource, resource)
+    ]
+    if scope_matched_permits:
+        clauses: list[str] = []
+        for s in scope_matched_permits[:3]:
+            ctx_snap = _format_context_snapshot(s.referenced_attrs, raw_context)
+            if s.conditions_text and ctx_snap:
+                clauses.append(
+                    f"permit policy {s.policy_id} requires ({s.conditions_text}), got {ctx_snap}"
+                )
+            elif s.conditions_text:
+                clauses.append(f"permit policy {s.policy_id} requires ({s.conditions_text})")
+            else:
+                clauses.append(f"permit policy {s.policy_id} did not match")
+        return "Denied (default-deny): " + "; ".join(clauses) + "."
+
+    return (
+        f"Denied (default-deny): no active permit policy covers "
+        f"principal {principal}, action {action}, resource {resource}."
+    )
+
+
 def compile_policy_set(policies: list[tuple[str, str]]) -> CompiledPolicySet:
     """Compile (policy_id, cedar_text) pairs into a single Cedar PolicySet.
 
@@ -137,21 +353,27 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> CompiledPolicySet:
     merged_static: dict[str, Any] = {}
     decimal_attrs: set[str] = set()
     datetime_attrs: set[str] = set()
+    statements: dict[str, StatementSummary] = {}
     for policy_id, cedar_text in policies:
         static_policies = parse_static_policies(cedar_text)
         for stmt in static_policies.values():
             _collect_typed_attrs(stmt.get("conditions"), decimal_attrs, datetime_attrs)
         if len(static_policies) == 1:
-            merged_static[policy_id] = next(iter(static_policies.values()))
+            stmt = next(iter(static_policies.values()))
+            merged_static[policy_id] = stmt
+            statements[policy_id] = _summarize_statement(policy_id, policy_id, stmt)
         else:
             for idx, stmt in enumerate(static_policies.values()):
-                merged_static[f"{policy_id}#{idx}"] = stmt
+                key = f"{policy_id}#{idx}"
+                merged_static[key] = stmt
+                statements[key] = _summarize_statement(key, policy_id, stmt)
 
     payload = {"templates": {}, "staticPolicies": merged_static, "templateLinks": []}
     return CompiledPolicySet(
         policy_set=cedarpy.PolicySet.from_json_str(json.dumps(payload)),
         decimal_attrs=frozenset(decimal_attrs),
         datetime_attrs=frozenset(datetime_attrs),
+        statements=statements,
     )
 
 
@@ -225,6 +447,8 @@ def normalize_context(
     for key, val in context.items():
         if not isinstance(key, str):
             raise ValueError("Context keys must be strings.")
+        if key in _FORBIDDEN_CONTEXT_KEYS:
+            raise ValueError(f"Forbidden context key '{key}'.")
         if val is None:
             continue
         normalized[key] = _normalize_value(
@@ -257,6 +481,8 @@ def evaluate_policy_set(
         for field_name, val in (("principal", principal), ("action", action), ("resource", resource)):
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"Field '{field_name}' must be a non-empty Cedar entity string.")
+            if _CONTROL_CHAR_RE.search(val):
+                raise ValueError(f"Field '{field_name}' contains disallowed control characters.")
 
         request = {
             "principal": principal,
@@ -272,16 +498,30 @@ def evaluate_policy_set(
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         errors = list(result.diagnostics.errors)
-        matched = _extract_policy_ids(list(result.diagnostics.reasons))
+        raw_reasons = list(result.diagnostics.reasons)
+        matched = _extract_policy_ids(raw_reasons)
         if errors:
             return EvaluationOutcome.deny(elapsed_ms, errors, matched_policy_ids=matched)
 
         allowed = bool(result.allowed)
+        explanation = (
+            ""
+            if allowed
+            else _explain_denial(
+                compiled,
+                principal=principal,
+                action=action,
+                resource=resource,
+                raw_context=context,
+                matched_reasons=raw_reasons,
+            )
+        )
         return EvaluationOutcome(
             verdict="ALLOW" if allowed else "DENY",
             allowed=allowed,
             matched_policy_ids=matched,
             latency_ms=elapsed_ms,
+            explanation=explanation,
         )
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - start) * 1000.0

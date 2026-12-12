@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.engine import compile_policy_set, evaluate_policy_set, parse_static_policies
+from app.formal import check_forbid_shadows_permit, check_statement_satisfiable
 from app.models import TestExecutionResult
 
 EXPECTED_SLOT_TYPES: dict[str, str] = {
@@ -113,11 +114,15 @@ def _detect_conflicts(
 ) -> list[str]:
     conflicts: list[str] = []
 
-    # 1. Unreachable / vacuous rules in candidate
+    # 1. Unreachable / vacuous / formally unsatisfiable rules in candidate
     for stmt in candidate_stmts:
         if any(_is_vacuous_condition(c) for c in stmt.conditions):
             conflicts.append(
                 f"Unreachable rule in {stmt.label}: condition is statically false and can never match."
+            )
+        elif stmt.conditions and not check_statement_satisfiable(stmt.conditions):
+            conflicts.append(
+                f"Unreachable rule in {stmt.label}: Z3 proved condition constraints are unsatisfiable."
             )
 
     all_stmts = candidate_stmts + active_stmts
@@ -148,6 +153,15 @@ def _detect_conflicts(
             ):
                 conflicts.append(
                     f"Direct conflict: {permit.label} and {forbid.label} have identical scope and conditions."
+                )
+                continue
+
+            # 4. Semantic forbid-shadowing proven by Z3 (e.g. forbid amount > 100 shadows permit amount > 200)
+            if _scope_subsumes(forbid, permit) and check_forbid_shadows_permit(
+                permit.conditions, forbid.conditions
+            ):
+                conflicts.append(
+                    f"Semantic shadowed permit: Z3 proved {permit.label} is completely overridden by forbid {forbid.label}."
                 )
 
     return conflicts

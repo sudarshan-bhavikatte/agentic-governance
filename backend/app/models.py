@@ -71,14 +71,23 @@ class VerifyResponse(BaseModel):
     test_results: list[TestExecutionResult] = Field(default_factory=list)
 
 
+class SymbolRegistry(BaseModel):
+    principals: list[str] = Field(default_factory=list)
+    actions: list[str] = Field(default_factory=list)
+    resources: list[str] = Field(default_factory=list)
+    attributes: list[str] = Field(default_factory=list)
+
+
 class ExtractRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     document_text: str = Field(..., min_length=1)
+    symbol_registry: SymbolRegistry | None = None
 
 
 class ExtractResponse(BaseModel):
     policy: PolicyResponse
     tests: list[PolicyTestResponse]
+    concept_map: dict[str, str] = Field(default_factory=dict)
 
 
 class ValidateResponse(BaseModel):
@@ -89,6 +98,7 @@ class ValidateResponse(BaseModel):
     latency_ms: float
     mode: DecisionMode = "enforce"
     errors: list[str] = Field(default_factory=list)
+    explanation: str = ""
 
 
 class SimulateRequest(BaseModel):
@@ -106,6 +116,7 @@ class SimulateResponse(BaseModel):
     matched_policy_ids: list[str] = Field(default_factory=list)
     latency_ms: float
     errors: list[str] = Field(default_factory=list)
+    explanation: str = ""
 
 
 class DecisionRecord(BaseModel):
@@ -118,3 +129,4 @@ class DecisionRecord(BaseModel):
     matched_policy_ids: list[str]
     latency_ms: float
     mode: DecisionMode
+    explanation: str = ""

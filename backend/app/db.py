@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     verdict TEXT NOT NULL CHECK (verdict IN ('ALLOW', 'DENY')),
     matched_policy_ids_json TEXT NOT NULL,
     latency_ms REAL NOT NULL,
-    mode TEXT NOT NULL DEFAULT 'enforce' CHECK (mode IN ('enforce', 'shadow'))
+    mode TEXT NOT NULL DEFAULT 'enforce' CHECK (mode IN ('enforce', 'shadow')),
+    explanation TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_policies_status ON policies(status);
@@ -85,6 +86,14 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()
+            }
+            if "explanation" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE decisions ADD COLUMN explanation TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -372,6 +381,7 @@ class Database:
         matched_policy_ids: list[str],
         latency_ms: float,
         mode: str = "enforce",
+        explanation: str = "",
     ) -> dict[str, Any]:
         decision_id = _new_id("dec")
         timestamp = _utc_now()
@@ -384,9 +394,9 @@ class Database:
                 """
                 INSERT INTO decisions (
                     id, timestamp, principal, tool, arguments_json, verdict,
-                    matched_policy_ids_json, latency_ms, mode
+                    matched_policy_ids_json, latency_ms, mode, explanation
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     decision_id,
@@ -398,6 +408,7 @@ class Database:
                     matched_json,
                     round(latency_ms, 4),
                     mode,
+                    explanation,
                 ),
             )
             self._conn.commit()
@@ -411,6 +422,7 @@ class Database:
             "matched_policy_ids": matched_policy_ids,
             "latency_ms": round(latency_ms, 4),
             "mode": mode,
+            "explanation": explanation,
         }
 
     def list_decisions(
@@ -465,6 +477,7 @@ class Database:
                     "matched_policy_ids": json.loads(row["matched_policy_ids_json"]),
                     "latency_ms": row["latency_ms"],
                     "mode": row["mode"],
+                    "explanation": row["explanation"] or "",
                 }
             )
         return results

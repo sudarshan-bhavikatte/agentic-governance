@@ -56,11 +56,13 @@ function errorResult(payload: Record<string, unknown>) {
 
 function formatDenial(toolName: string, decision: PolicyDecision) {
   const reason =
-    decision.errors.length > 0
-      ? decision.errors.join("; ")
-      : decision.matched_policy_ids.length > 0
-        ? `Denied by active policy (${decision.matched_policy_ids.join(", ")}).`
-        : "No active policy permits this tool call (default-deny).";
+    decision.explanation.trim().length > 0
+      ? decision.explanation
+      : decision.errors.length > 0
+        ? decision.errors.join("; ")
+        : decision.matched_policy_ids.length > 0
+          ? `Denied by active policy (${decision.matched_policy_ids.join(", ")}).`
+          : "No active policy permits this tool call (default-deny).";
 
   return errorResult({
     error: "POLICY_DENIED",

@@ -48,6 +48,7 @@ export interface VerifyResult {
 export interface ExtractResult {
   policy: Policy;
   tests: PolicyTest[];
+  concept_map?: Record<string, string>;
 }
 
 export interface SimulateResult {
@@ -56,6 +57,7 @@ export interface SimulateResult {
   matched_policy_ids: string[];
   latency_ms: number;
   errors: string[];
+  explanation: string;
 }
 
 export interface DecisionRecord {
@@ -68,6 +70,7 @@ export interface DecisionRecord {
   matched_policy_ids: string[];
   latency_ms: number;
   mode: DecisionMode;
+  explanation: string;
 }
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, "") || "/api";

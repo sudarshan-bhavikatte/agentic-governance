@@ -15,6 +15,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app.engine import parse_static_policies
+from app.models import SymbolRegistry
 
 RuleEffect = Literal["permit", "forbid"]
 ConditionOp = Literal[
@@ -331,10 +332,73 @@ def compile_rule_to_cedar(rule: StructuredRule) -> str:
     return text
 
 
-def compile_rules_to_cedar(rules: list[StructuredRule]) -> str:
+def validate_rules_against_registry(
+    rules: list[StructuredRule], registry: SymbolRegistry
+) -> None:
+    """Enforce MenTaL-style concept-symbol grounding against an allowlist registry."""
+    allowed_principals = {
+        _strip_entity_prefix(p, "Agent") for p in registry.principals if isinstance(p, str) and p.strip()
+    }
+    allowed_actions = {
+        _strip_entity_prefix(a, "Action") for a in registry.actions if isinstance(a, str) and a.strip()
+    }
+    allowed_resources = {
+        _strip_entity_prefix(r, "Tool") for r in registry.resources if isinstance(r, str) and r.strip()
+    }
+    allowed_attrs = {a.strip() for a in registry.attributes if isinstance(a, str) and a.strip()}
+
+    violations: list[str] = []
+    for idx, rule in enumerate(rules):
+        if allowed_principals:
+            for raw_p in rule.principals:
+                p = _strip_entity_prefix(raw_p, "Agent")
+                if p and p != "*" and p not in allowed_principals:
+                    violations.append(
+                        f"rule[{idx}] unregistered principal '{p}' (allowed: {sorted(allowed_principals)})"
+                    )
+        if allowed_actions:
+            raw_actions = list(rule.actions)
+            if rule.action and rule.action.strip():
+                raw_actions.insert(0, rule.action)
+            for raw_a in raw_actions:
+                a = _strip_entity_prefix(raw_a, "Action")
+                if a and a != "*" and a not in allowed_actions:
+                    violations.append(
+                        f"rule[{idx}] unregistered action '{a}' (allowed: {sorted(allowed_actions)})"
+                    )
+        if allowed_resources and rule.resource and rule.resource.strip():
+            r = _strip_entity_prefix(rule.resource, "Tool")
+            if r and r != "*" and r not in allowed_resources:
+                violations.append(
+                    f"rule[{idx}] unregistered resource '{r}' (allowed: {sorted(allowed_resources)})"
+                )
+        if allowed_attrs:
+            for cond in rule.conditions:
+                attr = cond.attribute.strip()
+                if attr not in allowed_attrs:
+                    violations.append(
+                        f"rule[{idx}] unregistered attribute '{attr}' (allowed: {sorted(allowed_attrs)})"
+                    )
+                rhs = _infer_rhs_attribute(cond)
+                if rhs is not None and rhs not in allowed_attrs:
+                    violations.append(
+                        f"rule[{idx}] unregistered rhs_attribute '{rhs}' (allowed: {sorted(allowed_attrs)})"
+                    )
+
+    if violations:
+        raise CompileError("Symbol registry violation (formalization drift): " + "; ".join(violations))
+
+
+def compile_rules_to_cedar(
+    rules: list[StructuredRule],
+    *,
+    registry: SymbolRegistry | None = None,
+) -> str:
     """Compile a list of StructuredRules into Cedar text and self-check via cedarpy."""
     if not rules:
         raise CompileError("At least one structured rule is required.")
+    if registry is not None:
+        validate_rules_against_registry(rules, registry)
     cedar_text = "\n\n".join(compile_rule_to_cedar(r) for r in rules)
     # Self-check: compiler must NEVER emit unparseable Cedar
     try:

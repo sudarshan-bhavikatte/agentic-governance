@@ -157,13 +157,14 @@ export function AuditLogView() {
               <th className="px-3 py-2 font-medium">Tool</th>
               <th className="px-3 py-2 font-medium">Arguments</th>
               <th className="px-3 py-2 font-medium">Policies</th>
+              <th className="px-3 py-2 font-medium">Explanation</th>
               <th className="px-3 py-2 font-medium text-right">Latency</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-800/70">
             {decisions.length === 0 && (
               <tr>
-                <td colSpan={8} className="px-3 py-10 text-center text-zinc-500">
+                <td colSpan={9} className="px-3 py-10 text-center text-zinc-500">
                   No decisions recorded yet.
                 </td>
               </tr>
@@ -196,6 +197,12 @@ export function AuditLogView() {
                 </td>
                 <td className="px-3 py-2 font-mono text-[11px] text-zinc-400 whitespace-nowrap">
                   {d.matched_policy_ids.length > 0 ? d.matched_policy_ids.join(", ") : "—"}
+                </td>
+                <td
+                  title={d.explanation || undefined}
+                  className="px-3 py-2 text-[11px] text-zinc-300 max-w-[320px] truncate"
+                >
+                  {d.explanation || "—"}
                 </td>
                 <td className="px-3 py-2 font-mono text-[11px] tabular-nums text-right text-zinc-300 whitespace-nowrap">
                   {d.latency_ms.toFixed(2)} ms

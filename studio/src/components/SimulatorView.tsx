@@ -398,6 +398,15 @@ export function SimulatorView() {
                 </div>
               </div>
 
+              {result.explanation && (
+                <div className="space-y-1 text-xs">
+                  <div className="text-zinc-400">Explanation</div>
+                  <div className="text-zinc-200 bg-zinc-950 border border-zinc-800 rounded p-2 leading-relaxed">
+                    {result.explanation}
+                  </div>
+                </div>
+              )}
+
               {result.errors.length > 0 && (
                 <div className="space-y-1 text-xs">
                   <div className="text-rose-300">Diagnostics</div>
