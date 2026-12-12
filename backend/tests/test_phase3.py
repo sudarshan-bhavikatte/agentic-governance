@@ -465,6 +465,7 @@ def test_compiler_handles_numeric_strings_iso_dates_and_rhs_attribute(tmp_path: 
                         {"attribute": "amount", "operator": "lt", "value": "500.00"},
                         {"attribute": "check_in", "operator": "lt", "value": "2026-12-31"},
                         {"attribute": "discount", "operator": "lte", "rhs_attribute": "amount"},
+                        {"attribute": "quantity", "operator": "lte", "value": "available_stock"},
                     ],
                 }
             ],
@@ -474,7 +475,7 @@ def test_compiler_handles_numeric_strings_iso_dates_and_rhs_attribute(tmp_path: 
                     "principal": "GM",
                     "action": "book_room",
                     "resource": "Reservation",
-                    "context": {"amount": 300, "check_in": "2026-06-15", "discount": 50},
+                    "context": {"amount": 300, "check_in": "2026-06-15", "discount": 50, "quantity": 2, "available_stock": 5},
                     "expected_verdict": "ALLOW",
                 },
                 {
@@ -482,7 +483,7 @@ def test_compiler_handles_numeric_strings_iso_dates_and_rhs_attribute(tmp_path: 
                     "principal": "GM",
                     "action": "book_room",
                     "resource": "Reservation",
-                    "context": {"amount": 300, "check_in": "2027-01-05", "discount": 50},
+                    "context": {"amount": 300, "check_in": "2027-01-05", "discount": 50, "quantity": 2, "available_stock": 5},
                     "expected_verdict": "DENY",
                 },
                 {
@@ -490,7 +491,15 @@ def test_compiler_handles_numeric_strings_iso_dates_and_rhs_attribute(tmp_path: 
                     "principal": "GM",
                     "action": "book_room",
                     "resource": "Reservation",
-                    "context": {"amount": 100, "check_in": "2026-06-15", "discount": 150},
+                    "context": {"amount": 100, "check_in": "2026-06-15", "discount": 150, "quantity": 2, "available_stock": 5},
+                    "expected_verdict": "DENY",
+                },
+                {
+                    "description": "Quantity exceeding available_stock denied",
+                    "principal": "GM",
+                    "action": "book_room",
+                    "resource": "Reservation",
+                    "context": {"amount": 100, "check_in": "2026-06-15", "discount": 10, "quantity": 8, "available_stock": 5},
                     "expected_verdict": "DENY",
                 },
             ],
@@ -505,7 +514,7 @@ def test_compiler_handles_numeric_strings_iso_dates_and_rhs_attribute(tmp_path: 
         ver = client.post(f"/policies/{pol['id']}/verify")
         assert ver.status_code == 200
         assert ver.json()["verified"] is True
-        assert ver.json()["tests_passed"] == 3
+        assert ver.json()["tests_passed"] == 4
 
 
 

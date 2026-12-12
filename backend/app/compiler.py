@@ -218,13 +218,25 @@ def _compile_comparison(ref: str, op: ConditionOp, value: Any) -> str:
     raise CompileError(f"Unsupported condition value type: {type(value).__name__}")
 
 
+def _infer_rhs_attribute(cond: RuleCondition) -> str | None:
+    if cond.rhs_attribute:
+        return cond.rhs_attribute.strip()
+    if cond.operator in _DECIMAL_METHODS and isinstance(cond.value, str):
+        raw = cond.value.strip()
+        if _try_parse_number(raw) is None and _try_datetime_literal(raw) is None:
+            candidate = raw[len("context.") :] if raw.startswith("context.") else raw
+            if _ATTR_RE.match(candidate):
+                return candidate
+    return None
+
+
 def _compile_condition(cond: RuleCondition) -> str:
     attr = cond.attribute.strip()
     if not _ATTR_RE.match(attr):
         raise CompileError(f"Invalid context attribute name '{attr}'.")
     ref = f"context.{attr}"
-    if cond.rhs_attribute:
-        rhs = cond.rhs_attribute.strip()
+    rhs = _infer_rhs_attribute(cond)
+    if rhs is not None:
         if not _ATTR_RE.match(rhs):
             raise CompileError(f"Invalid rhs_attribute name '{rhs}'.")
         rhs_ref = f"context.{rhs}"
