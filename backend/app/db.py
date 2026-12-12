@@ -245,6 +245,114 @@ class Database:
             self._conn.commit()
             return True, was_active
 
+    # --- Policy Tests ---
+
+    @staticmethod
+    def _row_to_policy_test(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "policy_id": row["policy_id"],
+            "description": row["description"],
+            "principal": row["principal"],
+            "action": row["action"],
+            "resource": row["resource"],
+            "context": json.loads(row["context_json"]),
+            "expected_verdict": row["expected_verdict"],
+        }
+
+    def create_policy_with_tests(
+        self,
+        *,
+        name: str,
+        cedar_text: str,
+        source_doc: str,
+        tests: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Atomically create a DRAFT policy and all its generated test cases."""
+        now = _utc_now()
+        policy_id = _new_id("pol")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO policies (id, name, source_doc, cedar_text, status, created_at, updated_at, activated_at)
+                VALUES (?, ?, ?, ?, 'DRAFT', ?, ?, NULL)
+                """,
+                (policy_id, name, source_doc, cedar_text, now, now),
+            )
+            for test in tests:
+                test_id = _new_id("tst")
+                safe_ctx = _sanitize_json(test.get("context", {}))
+                self._conn.execute(
+                    """
+                    INSERT INTO policy_tests (
+                        id, policy_id, description, principal, action, resource, context_json, expected_verdict
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        test_id,
+                        policy_id,
+                        test.get("description", ""),
+                        test["principal"],
+                        test["action"],
+                        test["resource"],
+                        json.dumps(safe_ctx, default=str, allow_nan=False),
+                        test["expected_verdict"],
+                    ),
+                )
+            self._conn.commit()
+            policy_row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
+            test_rows = self._conn.execute(
+                "SELECT * FROM policy_tests WHERE policy_id = ? ORDER BY rowid ASC", (policy_id,)
+            ).fetchall()
+        return dict(policy_row), [self._row_to_policy_test(r) for r in test_rows]
+
+    def create_policy_test(
+        self,
+        policy_id: str,
+        *,
+        description: str,
+        principal: str,
+        action: str,
+        resource: str,
+        context: dict[str, Any],
+        expected_verdict: str,
+    ) -> dict[str, Any] | None:
+        test_id = _new_id("tst")
+        safe_ctx = _sanitize_json(context)
+        ctx_json = json.dumps(safe_ctx, default=str, allow_nan=False)
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM policies WHERE id = ?", (policy_id,)).fetchone()
+            if exists is None:
+                return None
+            self._conn.execute(
+                """
+                INSERT INTO policy_tests (
+                    id, policy_id, description, principal, action, resource, context_json, expected_verdict
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (test_id, policy_id, description, principal, action, resource, ctx_json, expected_verdict),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM policy_tests WHERE id = ?", (test_id,)).fetchone()
+        return self._row_to_policy_test(row)
+
+    def list_policy_tests(self, policy_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM policy_tests WHERE policy_id = ? ORDER BY rowid ASC", (policy_id,)
+            ).fetchall()
+        return [self._row_to_policy_test(r) for r in rows]
+
+    def delete_policy_test(self, policy_id: str, test_id: str) -> bool:
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM policy_tests WHERE id = ? AND policy_id = ?", (test_id, policy_id)
+            )
+            self._conn.commit()
+            return cursor.rowcount > 0
+
     # --- Append-only decisions ---
 
     def append_decision(

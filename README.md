@@ -6,8 +6,8 @@ Lightweight, standalone Deterministic Policy Gateway for AI Agents (simplified A
 
 - **Phase 1 — Decision Core (`backend/`):** Complete
 - **Phase 2 — MCP Runtime Gateway + Demo Tool Server (`gateway/`, `demo-mcp/`):** Complete
-- **Phase 3 — LLM Extraction & Pre-Activation Verification (`backend/`):** Next
-- **Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`):** Planned
+- **Phase 3 — LLM Extraction & Pre-Activation Verification (`backend/`):** Complete
+- **Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`):** Next
 
 See [docs/PLAN.md](docs/PLAN.md) for the full build plan.
 
@@ -38,11 +38,13 @@ UPSTREAM_API_KEY=demo-secret npm --prefix gateway start
 npm --prefix gateway test
 ```
 
-### Key Endpoints (Phase 1)
+### Key Endpoints
 
+- `POST /extract` — Compile markdown/plain-text (JSON) or uploaded `.md`/`.txt`/`.pdf` policy docs into a `DRAFT` Cedar policy + generated `ALLOW`/`DENY` test cases via swappable OpenRouter LLM client.
 - `POST /policies`, `GET /policies`, `GET /policies/{id}`, `PUT /policies/{id}`, `DELETE /policies/{id}` — Policy CRUD (`DRAFT` default; editing `cedar_text` resets to `DRAFT`).
-- `POST /policies/{id}/verify` — Validate Cedar syntax (`DRAFT -> VERIFIED`).
-- `POST /policies/{id}/activate`, `POST /policies/{id}/deactivate` — Activate (`VERIFIED -> ACTIVE`) or deactivate (`ACTIVE -> VERIFIED`).
+- `GET /policies/{id}/tests`, `POST /policies/{id}/tests`, `DELETE /policies/{id}/tests/{test_id}` — Manage policy verification test cases.
+- `POST /policies/{id}/verify` — Run pre-activation verifier (Cedar syntax + `Agent`/`Action`/`Tool` schema + conflict/shadowed-`forbid`/unreachable rule checks + test suite execution) to transition `DRAFT -> VERIFIED`.
+- `POST /policies/{id}/activate`, `POST /policies/{id}/deactivate` — Re-verify and activate (`VERIFIED -> ACTIVE`) or deactivate (`ACTIVE -> VERIFIED`).
 - `POST /validate` — Deterministic runtime authorization against `ACTIVE` policies (zero LLM calls, fail-closed `DENY`, appends to `decisions`).
 - `POST /simulate` — Dry-run evaluation against candidate `cedar_text`, specific `policy_ids`, or `ACTIVE` policies without writing to `decisions`.
 - `GET /decisions` — Query append-only decision audit log.

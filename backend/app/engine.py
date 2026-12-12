@@ -42,7 +42,7 @@ class EvaluationOutcome:
         )
 
 
-def _parse_static_policies(cedar_text: str) -> dict[str, Any]:
+def parse_static_policies(cedar_text: str) -> dict[str, Any]:
     """Parse Cedar policy text and enforce static-only, non-empty statements."""
     if not isinstance(cedar_text, str) or not cedar_text.strip():
         raise ValueError("Policy cedar_text must be a non-empty string.")
@@ -59,15 +59,6 @@ def _parse_static_policies(cedar_text: str) -> dict[str, Any]:
     return static_policies
 
 
-def validate_cedar_syntax(cedar_text: str) -> list[str]:
-    """Return a list of syntax/structure errors for Cedar policy text (empty if valid)."""
-    try:
-        _parse_static_policies(cedar_text)
-        return []
-    except ValueError as exc:
-        return [str(exc)]
-
-
 def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
     """Compile (policy_id, cedar_text) pairs into a single Cedar PolicySet.
 
@@ -79,7 +70,7 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
 
     merged_static: dict[str, Any] = {}
     for policy_id, cedar_text in policies:
-        static_policies = _parse_static_policies(cedar_text)
+        static_policies = parse_static_policies(cedar_text)
         if len(static_policies) == 1:
             merged_static[policy_id] = next(iter(static_policies.values()))
         else:

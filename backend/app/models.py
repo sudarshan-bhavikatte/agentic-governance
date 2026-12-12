@@ -30,11 +30,55 @@ class PolicyResponse(BaseModel):
     activated_at: str | None = None
 
 
+class PolicyTestCreate(BaseModel):
+    description: str = ""
+    principal: str = Field(..., min_length=1)
+    action: str = Field(..., min_length=1)
+    resource: str = Field(..., min_length=1)
+    context: dict[str, Any] = Field(default_factory=dict)
+    expected_verdict: Verdict
+
+
+class PolicyTestResponse(BaseModel):
+    id: str
+    policy_id: str
+    description: str
+    principal: str
+    action: str
+    resource: str
+    context: dict[str, Any]
+    expected_verdict: Verdict
+
+
+class TestExecutionResult(BaseModel):
+    test_id: str
+    description: str
+    expected_verdict: Verdict
+    actual_verdict: Verdict
+    passed: bool
+    matched_policy_ids: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
 class VerifyResponse(BaseModel):
     policy_id: str
     verified: bool
     status: PolicyStatus
     errors: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    tests_run: int = 0
+    tests_passed: int = 0
+    test_results: list[TestExecutionResult] = Field(default_factory=list)
+
+
+class ExtractRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    document_text: str = Field(..., min_length=1)
+
+
+class ExtractResponse(BaseModel):
+    policy: PolicyResponse
+    tests: list[PolicyTestResponse]
 
 
 class ValidateResponse(BaseModel):
@@ -74,4 +118,3 @@ class DecisionRecord(BaseModel):
     matched_policy_ids: list[str]
     latency_ms: float
     mode: DecisionMode
-

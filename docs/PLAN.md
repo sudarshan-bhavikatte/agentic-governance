@@ -67,19 +67,19 @@ Enforce policies at the MCP protocol boundary and prove credential isolation.
 
 **Done when:** An unauthorized tool call never reaches `demo-mcp`, and the decision is recorded in `backend/` with matched policy IDs. *(Verified: 6/6 E2E integration tests pass against live `backend/` + `gateway/` + `demo-mcp/`.)*
 
-### Phase 3 — LLM Extraction & Pre-Activation Verification (`backend/`)
+### Phase 3 — LLM Extraction & Pre-Activation Verification (`backend/`) — DONE
 
 Turn plain-English policy docs into verified Cedar rules safely.
 
-- [ ] Implement `POST /extract`: accept markdown or PDF policy text and call an LLM (behind a thin swappable client interface) to produce draft Cedar rules plus auto-generated `ALLOW`/`DENY` test cases stored in `policy_tests`.
-- [ ] Implement the pre-activation verifier (`POST /policies/{id}/verify` and enforcement gate on `/activate`):
+- [x] Implement `POST /extract`: accept markdown or PDF policy text and call an LLM (behind a thin swappable client interface) to produce draft Cedar rules plus auto-generated `ALLOW`/`DENY` test cases stored in `policy_tests`.
+- [x] Implement the pre-activation verifier (`POST /policies/{id}/verify` and enforcement gate on `/activate`):
   - Validate Cedar syntax and schema.
   - Execute all associated allow/deny test cases against the candidate policy.
   - Check for rule conflicts and shadowed `forbid` rules (or policies that never match).
   - Block transition to `VERIFIED` / `ACTIVE` if any check fails, returning structured diagnostics.
-- [ ] Write offline tests (with a fake LLM client) covering extraction parsing, syntax/schema rejection, failing test rejection, conflict detection, and clean activation.
+- [x] Write offline tests (with a fake LLM client) covering extraction parsing, syntax/schema rejection, failing test rejection, conflict detection, and clean activation.
 
-**Done when:** A plain-English refund policy document compiles into draft Cedar + tests, broken/conflicting drafts are blocked from activation, and verified policies activate cleanly.
+**Done when:** A plain-English refund policy document compiles into draft Cedar + tests, broken/conflicting drafts are blocked from activation, and verified policies activate cleanly. *(Verified: 17/17 offline backend tests pass with `FakeExtractorClient`, including PDF extraction, schema/test/conflict rejection, and stale-verify activation gating.)*
 
 ### Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`)
 

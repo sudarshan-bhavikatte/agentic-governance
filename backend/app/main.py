@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from starlette.datastructures import UploadFile
 
 from app.db import Database
 from app.engine import (
@@ -15,14 +19,22 @@ from app.engine import (
     EvaluationOutcome,
     compile_policy_set,
     evaluate_policy_set,
-    validate_cedar_syntax,
+)
+from app.extractor import (
+    ExtractorClient,
+    default_extractor_from_env,
+    extract_text_from_pdf,
 )
 from app.models import (
     DecisionMode,
     DecisionRecord,
+    ExtractRequest,
+    ExtractResponse,
     PolicyCreate,
     PolicyResponse,
     PolicyStatus,
+    PolicyTestCreate,
+    PolicyTestResponse,
     PolicyUpdate,
     SimulateRequest,
     SimulateResponse,
@@ -30,12 +42,54 @@ from app.models import (
     Verdict,
     VerifyResponse,
 )
+from app.verifier import verify_policy_candidate
 
 
-def create_app(db_path: str | Path | None = None) -> FastAPI:
+async def _read_extract_input(request: Request) -> tuple[str | None, str]:
+    """Read policy document text from JSON or multipart file upload (markdown/text/PDF)."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        raw_name = form.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        upload = form.get("file")
+        if isinstance(upload, UploadFile):
+            raw_bytes = await upload.read()
+            filename = (upload.filename or "").lower()
+            is_pdf = filename.endswith(".pdf") or (upload.content_type or "").lower() == "application/pdf"
+            if is_pdf:
+                try:
+                    return name, extract_text_from_pdf(raw_bytes)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                text = raw_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise HTTPException(status_code=422, detail="Uploaded file must be UTF-8 text or PDF.") from exc
+            if not text:
+                raise HTTPException(status_code=422, detail="Uploaded policy document is empty.")
+            return name, text
+        raw_doc = form.get("document_text")
+        if isinstance(raw_doc, str) and raw_doc.strip():
+            return name, raw_doc.strip()
+        raise HTTPException(status_code=422, detail="Provide 'file' or 'document_text' in multipart form.")
+
+    try:
+        body = await request.json()
+        parsed = ExtractRequest.model_validate(body)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid extract request: {exc}") from exc
+    return parsed.name, parsed.document_text.strip()
+
+
+def create_app(
+    db_path: str | Path | None = None,
+    extractor: ExtractorClient | None = None,
+) -> FastAPI:
     resolved_db = db_path if db_path is not None else os.environ.get("AG_DB_PATH", "./governance.db")
     db = Database(resolved_db)
     cache = ActivePolicyCache()
+    resolved_extractor = extractor if extractor is not None else default_extractor_from_env()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -49,6 +103,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     )
     app.state.db = db
     app.state.cache = cache
+    app.state.extractor = resolved_extractor
 
     def _require_policy(policy_id: str) -> dict[str, Any]:
         policy = db.get_policy(policy_id)
@@ -59,6 +114,33 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    # --- Policy Extraction (Plain-English / PDF -> DRAFT Cedar + Tests) ---
+
+    @app.post("/extract", response_model=ExtractResponse, status_code=201)
+    async def extract_policy(request: Request) -> dict[str, Any]:
+        active_extractor: ExtractorClient | None = app.state.extractor
+        if active_extractor is None:
+            raise HTTPException(
+                status_code=503,
+                detail="LLM extractor is not configured. Set OPENROUTER_API_KEY.",
+            )
+
+        name, document_text = await _read_extract_input(request)
+        try:
+            extracted = await asyncio.to_thread(active_extractor.extract, document_text, name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Extractor upstream error: {exc}") from exc
+
+        policy, tests = db.create_policy_with_tests(
+            name=extracted.name,
+            cedar_text=extracted.cedar_text,
+            source_doc=document_text,
+            tests=[t.model_dump() for t in extracted.tests],
+        )
+        return {"policy": policy, "tests": tests}
 
     # --- Policy CRUD & Lifecycle ---
 
@@ -101,18 +183,63 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         if was_active:
             cache.invalidate()
 
+    # --- Policy Tests ---
+
+    @app.get("/policies/{policy_id}/tests", response_model=list[PolicyTestResponse])
+    def list_policy_tests(policy_id: str) -> list[dict[str, Any]]:
+        _require_policy(policy_id)
+        return db.list_policy_tests(policy_id)
+
+    @app.post("/policies/{policy_id}/tests", response_model=PolicyTestResponse, status_code=201)
+    def add_policy_test(policy_id: str, payload: PolicyTestCreate) -> dict[str, Any]:
+        created = db.create_policy_test(
+            policy_id,
+            description=payload.description,
+            principal=payload.principal,
+            action=payload.action,
+            resource=payload.resource,
+            context=payload.context,
+            expected_verdict=payload.expected_verdict,
+        )
+        if created is None:
+            raise HTTPException(status_code=404, detail="Policy not found.")
+        return created
+
+    @app.delete("/policies/{policy_id}/tests/{test_id}", status_code=204)
+    def delete_policy_test(policy_id: str, test_id: str) -> None:
+        _require_policy(policy_id)
+        if not db.delete_policy_test(policy_id, test_id):
+            raise HTTPException(status_code=404, detail="Policy test not found.")
+
+    # --- Pre-Activation Verification & Activation ---
+
     @app.post("/policies/{policy_id}/verify", response_model=VerifyResponse)
     def verify_policy(policy_id: str) -> Any:
         policy = _require_policy(policy_id)
-        errors = validate_cedar_syntax(policy["cedar_text"])
-        if errors:
+        tests = db.list_policy_tests(policy_id)
+        active_policies = db.list_active_policy_sources()
+        report = verify_policy_candidate(
+            policy_id=policy_id,
+            cedar_text=policy["cedar_text"],
+            tests=tests,
+            active_policies=active_policies,
+        )
+
+        tests_run = len(report.test_results)
+        tests_passed = sum(1 for t in report.test_results if t.passed)
+
+        if not report.verified:
             return JSONResponse(
                 status_code=422,
                 content=VerifyResponse(
                     policy_id=policy_id,
                     verified=False,
                     status=policy["status"],
-                    errors=errors,
+                    errors=report.errors,
+                    conflicts=report.conflicts,
+                    tests_run=tests_run,
+                    tests_passed=tests_passed,
+                    test_results=report.test_results,
                 ).model_dump(),
             )
 
@@ -128,10 +255,40 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             verified=True,
             status=updated["status"],
             errors=[],
+            conflicts=[],
+            tests_run=tests_run,
+            tests_passed=tests_passed,
+            test_results=report.test_results,
         )
 
     @app.post("/policies/{policy_id}/activate", response_model=PolicyResponse)
     def activate_policy(policy_id: str) -> dict[str, Any]:
+        policy = _require_policy(policy_id)
+        if policy["status"] == "DRAFT":
+            raise HTTPException(
+                status_code=409,
+                detail="Policy must be VERIFIED before activation. Call /verify first.",
+            )
+        if policy["status"] == "ACTIVE":
+            return policy
+
+        # Re-check verifier gate against current tests and ACTIVE policies before activating.
+        report = verify_policy_candidate(
+            policy_id=policy_id,
+            cedar_text=policy["cedar_text"],
+            tests=db.list_policy_tests(policy_id),
+            active_policies=db.list_active_policy_sources(),
+        )
+        if not report.verified:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "Pre-activation verification failed.",
+                    "errors": report.errors,
+                    "conflicts": report.conflicts,
+                },
+            )
+
         try:
             result = db.activate_policy(policy_id)
         except ValueError as exc:

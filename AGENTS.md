@@ -49,8 +49,8 @@ Minimal Studio UI (studio/ — React + Vite + Tailwind, Phase 4)
 
 ## Status and workflow
 
-- Current status: **Phase 2 complete (`gateway/` + `demo-mcp/`). Next: Phase 3 (`backend/` LLM extraction & pre-activation verification).** See [docs/PLAN.md](docs/PLAN.md) for the phased build plan and exit criteria.
-- Run backend tests offline with `backend/.venv/bin/pytest -v backend/tests/test_api.py` (or `uv run --directory backend pytest -v`).
+- Current status: **Phase 3 complete (`backend/` LLM extraction & pre-activation verification). Next: Phase 4 (`studio/` UI & `benchmarks/`).** See [docs/PLAN.md](docs/PLAN.md) for the phased build plan and exit criteria.
+- Run all backend tests offline with `backend/.venv/bin/pytest -v backend/tests/` (or `uv run --directory backend pytest -v`).
 - Build and run Phase 2 integration tests with `npm --prefix demo-mcp run build && npm --prefix gateway test`.
 - Start backend locally with `uv run --directory backend uvicorn app.main:create_app --factory --reload`.
 - Start MCP gateway locally over `stdio` with `UPSTREAM_API_KEY=demo-key npm --prefix gateway start`.
