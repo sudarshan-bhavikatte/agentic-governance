@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import httpx
 from pypdf import PdfReader
 
+from app.engine import parse_static_policies
 from app.models import PolicyTestCreate
 
 EXTRACTION_SYSTEM_PROMPT = """You convert plain-English agent governance policies into deterministic Cedar policies and unit test cases.
@@ -17,7 +18,7 @@ EXTRACTION_SYSTEM_PROMPT = """You convert plain-English agent governance policie
 Return STRICT JSON only (no prose, no markdown outside JSON) matching this exact schema:
 {
   "name": "Short descriptive policy name",
-  "cedar_text": "Valid static Cedar permit/forbid policy statements",
+  "cedar_text": "permit(\\n  principal == Agent::\\"support-bot\\",\\n  action == Action::\\"process_refund\\",\\n  resource == Tool::\\"orders/process_refund\\"\\n) when {\\n  context.amount.lessThanOrEqual(decimal(\\"500.00\\"))\\n};",
   "tests": [
     {
       "description": "What this test checks",
@@ -26,15 +27,27 @@ Return STRICT JSON only (no prose, no markdown outside JSON) matching this exact
       "resource": "Tool::\\"orders/process_refund\\"",
       "context": {"amount": 100.0},
       "expected_verdict": "ALLOW"
+    },
+    {
+      "description": "Deny over-limit refund",
+      "principal": "Agent::\\"support-bot\\"",
+      "action": "Action::\\"process_refund\\"",
+      "resource": "Tool::\\"orders/process_refund\\"",
+      "context": {"amount": 650.0},
+      "expected_verdict": "DENY"
     }
   ]
 }
 
-Rules:
-- Use ONLY entity types Agent (principal), Action (action), and Tool (resource).
-- Use static permit/forbid statements only (no templates).
-- For decimal/float amounts in Cedar conditions, use Cedar decimal methods, e.g. `context.amount.lessThanOrEqual(decimal("500.00"))`.
-- Include both ALLOW and DENY test cases covering boundary and forbidden conditions.
+Strict Cedar Syntax Rules (MUST follow exactly):
+- Every statement MUST declare all three scope clauses: `principal`, `action`, and `resource` inside `permit(...)` or `forbid(...)`. Example: `permit(principal == Agent::"admin", action == Action::"update_price", resource == Tool::"products/update") when { context.price.greaterThan(decimal("0.00")) };`.
+- NEVER omit `principal`, `action`, or `resource`, and NEVER use `if` — Cedar uses `when { ... }` or `unless { ... }`, ending with `;`.
+- NEVER use `||` or `&&` inside the `permit(...)` or `forbid(...)` head! For multiple principals or resources, either write separate statements OR leave the head unconstrained (`principal,`) and put `principal == Agent::"A" || principal == Agent::"B"` inside `when { ... }`. For multiple actions, use `action in [Action::"a", Action::"b"]`.
+- Use ONLY entity types `Agent` (principal), `Action` (action), and `Tool` (resource).
+- Use static `permit`/`forbid` statements only (no templates).
+- For decimal/float amounts in Cedar conditions, use Cedar decimal methods: `.lessThan(...)`, `.lessThanOrEqual(...)`, `.greaterThan(...)`, `.greaterThanOrEqual(...)` with `decimal("0.00")`.
+- Do NOT write redundant `forbid` rules that contradict or shadow a `permit` unless explicitly required; Cedar is default-deny.
+- Include both ALLOW and DENY test cases whose `principal`, `action`, `resource`, and `context` match the generated Cedar policy.
 """
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
@@ -125,11 +138,7 @@ class OpenRouterExtractorClient:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
 
-    def extract(self, document_text: str, policy_name: str | None = None) -> ExtractionResult:
-        user_prompt = document_text.strip()
-        if policy_name:
-            user_prompt = f"Policy name: {policy_name}\n\n{user_prompt}"
-
+    def _chat(self, messages: list[dict[str, str]]) -> str:
         response = httpx.post(
             f"{self.base_url}/chat/completions",
             headers={
@@ -140,10 +149,7 @@ class OpenRouterExtractorClient:
                 "model": self.model,
                 "temperature": 0,
                 "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
+                "messages": messages,
             },
             timeout=self.timeout_s,
         )
@@ -155,7 +161,38 @@ class OpenRouterExtractorClient:
             raise ValueError("Unexpected OpenRouter response format.") from exc
         if not isinstance(content, str):
             raise ValueError("OpenRouter response content must be a string.")
-        return parse_extraction_json(content, fallback_name=policy_name)
+        return content
+
+    def extract(self, document_text: str, policy_name: str | None = None) -> ExtractionResult:
+        user_prompt = document_text.strip()
+        if policy_name:
+            user_prompt = f"Policy name: {policy_name}\n\n{user_prompt}"
+
+        messages = [
+            {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+        raw_content = self._chat(messages)
+        result = parse_extraction_json(raw_content, fallback_name=policy_name)
+
+        # One-shot deterministic Cedar syntax repair if LLM emitted invalid Cedar
+        try:
+            parse_static_policies(result.cedar_text)
+            return result
+        except ValueError as syntax_err:
+            repair_messages = messages + [
+                {"role": "assistant", "content": raw_content},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your cedar_text failed Cedar syntax parsing with: {syntax_err}. "
+                        "Fix the Cedar syntax (remember: no ||/&& in permit/forbid head, use `when { ... }`) "
+                        "and return the complete valid JSON."
+                    ),
+                },
+            ]
+            repaired_raw = self._chat(repair_messages)
+            return parse_extraction_json(repaired_raw, fallback_name=policy_name)
 
 
 def default_extractor_from_env() -> ExtractorClient | None:
