@@ -11,7 +11,15 @@ Lightweight, standalone Deterministic Policy Gateway for AI Agents (simplified A
 
 See [docs/PLAN.md](docs/PLAN.md) for the full build plan.
 
-## Quick Start (Backend)
+## Quick Start
+
+```bash
+./run.sh          # Start Policy API (:8000) + Studio UI (:5173)
+./run.sh test     # Run backend unit tests + MCP gateway E2E tests
+./run.sh bench    # Run latency and adversarial evaluation benchmarks
+```
+
+### Manual Commands (Backend)
 
 ```bash
 uv sync --directory backend
