@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Environment & runtime data
+.env
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Node (Phase 2 / Phase 4)
+node_modules/
+
+# OS / Editors / Local indexes
+.DS_Store
+.vscode/
+.idea/
+.codegraph/

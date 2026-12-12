@@ -1,0 +1,20 @@
+[project]
+name = "agentic-governance-backend"
+version = "0.1.0"
+description = "Deterministic Cedar Policy & Decision API for Agentic Governance"
+requires-python = ">=3.12"
+dependencies = [
+    "cedarpy>=0.5.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
