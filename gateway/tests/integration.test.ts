@@ -290,6 +290,17 @@ describe("MCP Runtime Gateway + demo-mcp end-to-end integration", () => {
       const body = parseFirstTextJson(res);
       assert.equal(body.error, "POLICY_DENIED");
       assert.match(String(body.reason), /Unmapped or ungoverned tool/i);
+
+      // Prototype property names must also be rejected as unmapped (not matched via Object.prototype)
+      const protoRes = await gw.client.callTool({
+        name: "toString",
+        arguments: {},
+      });
+      assert.equal(protoRes.isError, true);
+      const protoBody = parseFirstTextJson(protoRes);
+      assert.equal(protoBody.error, "POLICY_DENIED");
+      assert.match(String(protoBody.reason), /Unmapped or ungoverned tool/i);
+
       assert.deepEqual(readCallLog(callLogPath), []);
     } finally {
       await gw.close();

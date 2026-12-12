@@ -1,6 +1,6 @@
 import type { GatewayConfig, GatewayMode } from "./config.js";
 
-export type DecisionSource = "policy" | "unmapped" | "backend_error";
+export type DecisionSource = "policy" | "unmapped" | "malformed" | "backend_error";
 
 export interface ValidateRequestPayload {
   principal: string;
@@ -21,6 +21,15 @@ export interface PolicyDecision {
   source: DecisionSource;
 }
 
+interface BackendValidateResponse {
+  decision_id: string | null;
+  verdict: "ALLOW" | "DENY";
+  allowed: boolean;
+  matched_policy_ids: unknown[];
+  latency_ms: number;
+  errors: unknown[];
+}
+
 function escapeCedarId(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 }
@@ -30,6 +39,7 @@ export function buildValidatePayload(
   toolName: string,
   args: Record<string, unknown>,
 ): ValidateRequestPayload | null {
+  if (!Object.hasOwn(config.toolMap, toolName)) return null;
   const resource = config.toolMap[toolName];
   if (!resource) return null;
 
@@ -42,7 +52,7 @@ export function buildValidatePayload(
   };
 }
 
-function failClosedDecision(
+export function failClosedDecision(
   mode: GatewayMode,
   source: Exclude<DecisionSource, "policy">,
   error: string,
@@ -59,22 +69,17 @@ function failClosedDecision(
   };
 }
 
-function isValidBackendResponse(data: unknown): data is {
-  decision_id: string;
-  verdict: "ALLOW" | "DENY";
-  allowed: boolean;
-  matched_policy_ids: string[];
-  latency_ms: number;
-  mode: GatewayMode;
-  errors: string[];
-} {
-  if (!data || typeof data !== "object") return false;
+function isValidBackendResponse(data: unknown): data is BackendValidateResponse {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
   const obj = data as Record<string, unknown>;
+  const validDecisionId = obj.decision_id === null || typeof obj.decision_id === "string";
   return (
+    validDecisionId &&
     (obj.verdict === "ALLOW" || obj.verdict === "DENY") &&
     typeof obj.allowed === "boolean" &&
     Array.isArray(obj.matched_policy_ids) &&
-    typeof obj.latency_ms === "number"
+    typeof obj.latency_ms === "number" &&
+    Array.isArray(obj.errors)
   );
 }
 
@@ -119,13 +124,13 @@ export async function validateToolCall(
 
     const allowed = parsed.verdict === "ALLOW" && parsed.allowed === true;
     return {
-      decision_id: parsed.decision_id ?? null,
+      decision_id: parsed.decision_id,
       verdict: allowed ? "ALLOW" : "DENY",
       allowed,
       matched_policy_ids: parsed.matched_policy_ids.map(String),
       latency_ms: parsed.latency_ms,
       mode: config.mode,
-      errors: Array.isArray(parsed.errors) ? parsed.errors.map(String) : [],
+      errors: parsed.errors.map(String),
       source: "policy",
     };
   } catch (err) {

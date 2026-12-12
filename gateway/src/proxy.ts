@@ -7,7 +7,7 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { GatewayConfig } from "./config.js";
-import { validateToolCall, type PolicyDecision } from "./policy.js";
+import { failClosedDecision, validateToolCall, type PolicyDecision } from "./policy.js";
 
 function buildUpstreamEnv(config: GatewayConfig): Record<string, string> {
   const env: Record<string, string> = {};
@@ -32,11 +32,25 @@ function sanitizeToolResult<T extends Record<string, unknown>>(result: T, secret
   return {
     ...result,
     content: result.content.map((item: unknown) => {
-      if (item && typeof item === "object" && "type" in item && item.type === "text" && "text" in item && typeof item.text === "string") {
+      if (
+        item &&
+        typeof item === "object" &&
+        "type" in item &&
+        item.type === "text" &&
+        "text" in item &&
+        typeof item.text === "string"
+      ) {
         return { ...item, text: redactSecret(item.text, secret) };
       }
       return item;
     }),
+  };
+}
+
+function errorResult(payload: Record<string, unknown>) {
+  return {
+    isError: true,
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
   };
 }
 
@@ -48,22 +62,14 @@ function formatDenial(toolName: string, decision: PolicyDecision) {
         ? `Denied by active policy (${decision.matched_policy_ids.join(", ")}).`
         : "No active policy permits this tool call (default-deny).";
 
-  return {
-    isError: true,
-    content: [
-      {
-        type: "text" as const,
-        text: JSON.stringify({
-          error: "POLICY_DENIED",
-          verdict: "DENY",
-          tool: toolName,
-          decision_id: decision.decision_id,
-          matched_policy_ids: decision.matched_policy_ids,
-          reason,
-        }),
-      },
-    ],
-  };
+  return errorResult({
+    error: "POLICY_DENIED",
+    verdict: "DENY",
+    tool: toolName,
+    decision_id: decision.decision_id,
+    matched_policy_ids: decision.matched_policy_ids,
+    reason,
+  });
 }
 
 export interface RunningGateway {
@@ -96,13 +102,21 @@ export async function startGateway(config: GatewayConfig): Promise<RunningGatewa
   gatewayServer.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name;
     const rawArgs = request.params.arguments;
-    const args: Record<string, unknown> =
-      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+    if (
+      rawArgs !== undefined &&
+      (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))
+    ) {
+      return formatDenial(
+        toolName,
+        failClosedDecision(config.mode, "malformed", "Tool arguments must be a JSON object."),
+      );
+    }
+    const args: Record<string, unknown> = rawArgs ?? {};
 
     const decision = await validateToolCall(config, toolName, args);
 
     // Shadow mode forwards policy-denied calls only when backend recorded the DENY verdict.
-    // Unmapped tools and backend failures always fail closed.
+    // Unmapped tools, malformed inputs, and backend failures always fail closed.
     const shouldForward =
       decision.allowed || (config.mode === "shadow" && decision.source === "policy");
 
@@ -118,24 +132,21 @@ export async function startGateway(config: GatewayConfig): Promise<RunningGatewa
       return sanitizeToolResult(upstreamResult, config.upstreamApiKey);
     } catch (err) {
       const rawMessage = err instanceof Error ? err.message : String(err);
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({
-              error: "UPSTREAM_ERROR",
-              tool: toolName,
-              reason: redactSecret(rawMessage, config.upstreamApiKey),
-            }),
-          },
-        ],
-      };
+      return errorResult({
+        error: "UPSTREAM_ERROR",
+        tool: toolName,
+        reason: redactSecret(rawMessage, config.upstreamApiKey),
+      });
     }
   });
 
   const serverTransport = new StdioServerTransport();
-  await gatewayServer.connect(serverTransport);
+  try {
+    await gatewayServer.connect(serverTransport);
+  } catch (err) {
+    await upstreamClient.close();
+    throw err;
+  }
 
   return {
     close: async () => {

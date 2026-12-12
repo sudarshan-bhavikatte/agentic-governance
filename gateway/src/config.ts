@@ -59,8 +59,16 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Gateway
     ? parseJsonRecord(env.AG_TOOL_MAP_JSON, "AG_TOOL_MAP_JSON")
     : { ...DEFAULT_TOOL_MAP };
 
-  const timeoutRaw = Number(env.AG_VALIDATE_TIMEOUT_MS ?? "3000");
-  const validateTimeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 3000;
+  let validateTimeoutMs = 3000;
+  if (env.AG_VALIDATE_TIMEOUT_MS !== undefined && env.AG_VALIDATE_TIMEOUT_MS !== "") {
+    const parsedTimeout = Number(env.AG_VALIDATE_TIMEOUT_MS);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+      throw new Error(
+        `Invalid AG_VALIDATE_TIMEOUT_MS "${env.AG_VALIDATE_TIMEOUT_MS}"; expected a positive number.`,
+      );
+    }
+    validateTimeoutMs = parsedTimeout;
+  }
 
   return {
     backendUrl: (env.AG_BACKEND_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, ""),
