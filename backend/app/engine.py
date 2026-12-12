@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
 
@@ -28,9 +29,10 @@ _EMPTY_POLICY_SET = cedarpy.PolicySet.from_json_str(
 class CompiledPolicySet:
     policy_set: cedarpy.PolicySet
     decimal_attrs: frozenset[str] = frozenset()
+    datetime_attrs: frozenset[str] = frozenset()
 
 
-_EMPTY_COMPILED = CompiledPolicySet(policy_set=_EMPTY_POLICY_SET, decimal_attrs=frozenset())
+_EMPTY_COMPILED = CompiledPolicySet(policy_set=_EMPTY_POLICY_SET)
 
 
 @dataclass(frozen=True)
@@ -82,11 +84,11 @@ def _context_attr_name(node: Any) -> str | None:
     return None
 
 
-def _collect_decimal_attrs(node: Any, out: set[str]) -> None:
-    """Walk Cedar JSON AST to find context attributes compared as Cedar decimals."""
+def _collect_typed_attrs(node: Any, decimal_out: set[str], datetime_out: set[str]) -> None:
+    """Walk Cedar JSON AST to find context attributes compared as Cedar decimals or datetimes."""
     if isinstance(node, list):
         for item in node:
-            _collect_decimal_attrs(item, out)
+            _collect_typed_attrs(item, decimal_out, datetime_out)
         return
     if not isinstance(node, dict):
         return
@@ -96,23 +98,31 @@ def _collect_decimal_attrs(node: Any, out: set[str]) -> None:
             for arg in node[op]:
                 attr = _context_attr_name(arg)
                 if attr:
-                    out.add(attr)
+                    decimal_out.add(attr)
 
-    for eq_op in ("==", "!="):
-        if eq_op in node and isinstance(node[eq_op], dict):
-            left = node[eq_op].get("left")
-            right = node[eq_op].get("right")
+    for cmp_op in ("==", "!=", "<", "<=", ">", ">="):
+        if cmp_op in node and isinstance(node[cmp_op], dict):
+            left = node[cmp_op].get("left")
+            right = node[cmp_op].get("right")
             if isinstance(right, dict) and "decimal" in right:
                 attr = _context_attr_name(left)
                 if attr:
-                    out.add(attr)
+                    decimal_out.add(attr)
             if isinstance(left, dict) and "decimal" in left:
                 attr = _context_attr_name(right)
                 if attr:
-                    out.add(attr)
+                    decimal_out.add(attr)
+            if isinstance(right, dict) and "datetime" in right:
+                attr = _context_attr_name(left)
+                if attr:
+                    datetime_out.add(attr)
+            if isinstance(left, dict) and "datetime" in left:
+                attr = _context_attr_name(right)
+                if attr:
+                    datetime_out.add(attr)
 
     for val in node.values():
-        _collect_decimal_attrs(val, out)
+        _collect_typed_attrs(val, decimal_out, datetime_out)
 
 
 def compile_policy_set(policies: list[tuple[str, str]]) -> CompiledPolicySet:
@@ -126,10 +136,11 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> CompiledPolicySet:
 
     merged_static: dict[str, Any] = {}
     decimal_attrs: set[str] = set()
+    datetime_attrs: set[str] = set()
     for policy_id, cedar_text in policies:
         static_policies = parse_static_policies(cedar_text)
         for stmt in static_policies.values():
-            _collect_decimal_attrs(stmt.get("conditions"), decimal_attrs)
+            _collect_typed_attrs(stmt.get("conditions"), decimal_attrs, datetime_attrs)
         if len(static_policies) == 1:
             merged_static[policy_id] = next(iter(static_policies.values()))
         else:
@@ -140,6 +151,7 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> CompiledPolicySet:
     return CompiledPolicySet(
         policy_set=cedarpy.PolicySet.from_json_str(json.dumps(payload)),
         decimal_attrs=frozenset(decimal_attrs),
+        datetime_attrs=frozenset(datetime_attrs),
     )
 
 
@@ -155,7 +167,21 @@ def _to_cedar_decimal(value: int | float) -> dict[str, Any]:
     return {"__extn": {"fn": "decimal", "arg": format(dec, "f")}}
 
 
-def _normalize_value(value: Any, *, force_decimal: bool = False) -> Any:
+def _to_cedar_datetime(value: str) -> dict[str, Any]:
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO-8601 datetime value: {value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    return {"__extn": {"fn": "datetime", "arg": parsed.strftime("%Y-%m-%dT%H:%M:%SZ")}}
+
+
+def _normalize_value(
+    value: Any, *, force_decimal: bool = False, force_datetime: bool = False
+) -> Any:
     if isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -167,6 +193,8 @@ def _normalize_value(value: Any, *, force_decimal: bool = False) -> Any:
     if isinstance(value, float):
         return _to_cedar_decimal(value)
     if isinstance(value, str):
+        if force_datetime:
+            return _to_cedar_datetime(value)
         return value
     if isinstance(value, list):
         return [_normalize_value(item) for item in value]
@@ -181,13 +209,14 @@ def normalize_context(
     context: dict[str, Any],
     *,
     decimal_attrs: frozenset[str] = frozenset(),
+    datetime_attrs: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Normalize MCP tool arguments into Cedar-compatible context values.
 
     - bool -> bool
     - int -> Cedar long (or Cedar decimal if referenced as decimal in compiled policies)
     - float -> Cedar decimal extension (4 decimal places)
-    - str -> str
+    - str -> str (or Cedar datetime if referenced as datetime in compiled policies)
     - dict / list -> recursively normalized (None keys omitted from dicts)
     """
     if not isinstance(context, dict):
@@ -198,7 +227,11 @@ def normalize_context(
             raise ValueError("Context keys must be strings.")
         if val is None:
             continue
-        normalized[key] = _normalize_value(val, force_decimal=key in decimal_attrs)
+        normalized[key] = _normalize_value(
+            val,
+            force_decimal=key in decimal_attrs,
+            force_datetime=key in datetime_attrs,
+        )
     return normalized
 
 
@@ -229,7 +262,11 @@ def evaluate_policy_set(
             "principal": principal,
             "action": action,
             "resource": resource,
-            "context": normalize_context(context, decimal_attrs=compiled.decimal_attrs),
+            "context": normalize_context(
+                context,
+                decimal_attrs=compiled.decimal_attrs,
+                datetime_attrs=compiled.datetime_attrs,
+            ),
         }
         result = cedarpy.is_authorized(request, compiled.policy_set, [])
         elapsed_ms = (time.perf_counter() - start) * 1000.0

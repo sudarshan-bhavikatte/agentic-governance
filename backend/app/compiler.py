@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ ConditionOp = Literal[
 ]
 
 _ATTR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LONG_OPS: dict[str, str] = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
 _DECIMAL_METHODS: dict[str, str] = {
     "gt": "greaterThan",
     "gte": "greaterThanOrEqual",
@@ -49,7 +51,8 @@ class CompileError(ValueError):
 class RuleCondition(BaseModel):
     attribute: str = Field(..., min_length=1)
     operator: ConditionOp
-    value: Any
+    value: Any = None
+    rhs_attribute: str | None = None
     join: Literal["and", "or"] = "and"
 
 
@@ -118,6 +121,32 @@ def _scalar_literal(value: Any) -> str:
     raise CompileError(f"Unsupported scalar literal type: {type(value).__name__}")
 
 
+def _try_parse_number(raw: str) -> Decimal | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dec = Decimal(s)
+    except InvalidOperation:
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _try_datetime_literal(raw: str) -> str | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    return f'datetime("{parsed.strftime("%Y-%m-%dT%H:%M:%SZ")}")'
+
+
 def _compile_comparison(ref: str, op: ConditionOp, value: Any) -> str:
     if isinstance(value, bool):
         lit = "true" if value else "false"
@@ -146,15 +175,38 @@ def _compile_comparison(ref: str, op: ConditionOp, value: Any) -> str:
             return f'{ref} like "*{_escape_cedar_pattern(value)}*"'
         if op == "not_contains":
             return f'!({ref} like "*{_escape_cedar_pattern(value)}*")'
-        raise CompileError(f"Operator '{op}' is not valid for strings.")
+        if op in _DECIMAL_METHODS:
+            num = _try_parse_number(value)
+            if num is not None:
+                return f"{ref}.{_DECIMAL_METHODS[op]}({_decimal_literal(float(num))})"
+            dt_lit = _try_datetime_literal(value)
+            if dt_lit is not None:
+                return f"{ref} {_LONG_OPS[op]} {dt_lit}"
+        raise CompileError(
+            f"Operator '{op}' is not valid for string '{value}'; use numeric or ISO-8601 date/timestamp values."
+        )
 
     if isinstance(value, list):
         if op == "between":
-            if len(value) != 2 or not (_is_number(value[0]) and _is_number(value[1])):
-                raise CompileError("Operator 'between' requires a 2-element numeric list [low, high].")
-            lo = _decimal_literal(value[0])
-            hi = _decimal_literal(value[1])
-            return f"{ref}.greaterThanOrEqual({lo}) && {ref}.lessThanOrEqual({hi})"
+            if len(value) != 2:
+                raise CompileError("Operator 'between' requires a 2-element list [low, high].")
+            lo_raw, hi_raw = value[0], value[1]
+            if _is_number(lo_raw) and _is_number(hi_raw):
+                return (
+                    f"{ref}.greaterThanOrEqual({_decimal_literal(lo_raw)}) && "
+                    f"{ref}.lessThanOrEqual({_decimal_literal(hi_raw)})"
+                )
+            if isinstance(lo_raw, str) and isinstance(hi_raw, str):
+                lo_num, hi_num = _try_parse_number(lo_raw), _try_parse_number(hi_raw)
+                if lo_num is not None and hi_num is not None:
+                    return (
+                        f"{ref}.greaterThanOrEqual({_decimal_literal(float(lo_num))}) && "
+                        f"{ref}.lessThanOrEqual({_decimal_literal(float(hi_num))})"
+                    )
+                lo_dt, hi_dt = _try_datetime_literal(lo_raw), _try_datetime_literal(hi_raw)
+                if lo_dt is not None and hi_dt is not None:
+                    return f"{ref} >= {lo_dt} && {ref} <= {hi_dt}"
+            raise CompileError("Operator 'between' requires two numeric or two ISO-8601 date/timestamp bounds.")
         if op in ("in", "not_in"):
             if not value:
                 raise CompileError(f"Operator '{op}' requires a non-empty list.")
@@ -171,6 +223,22 @@ def _compile_condition(cond: RuleCondition) -> str:
     if not _ATTR_RE.match(attr):
         raise CompileError(f"Invalid context attribute name '{attr}'.")
     ref = f"context.{attr}"
+    if cond.rhs_attribute:
+        rhs = cond.rhs_attribute.strip()
+        if not _ATTR_RE.match(rhs):
+            raise CompileError(f"Invalid rhs_attribute name '{rhs}'.")
+        rhs_ref = f"context.{rhs}"
+        if cond.operator in _DECIMAL_METHODS:
+            comp = f"{ref}.{_DECIMAL_METHODS[cond.operator]}({rhs_ref})"
+        elif cond.operator == "eq":
+            comp = f"{ref} == {rhs_ref}"
+        elif cond.operator == "neq":
+            comp = f"{ref} != {rhs_ref}"
+        else:
+            raise CompileError(
+                f"Operator '{cond.operator}' cannot compare two attributes; use gt/gte/lt/lte/eq/neq."
+            )
+        return f"context has {attr} && context has {rhs} && {comp}"
     comp = _compile_comparison(ref, cond.operator, cond.value)
     return f"context has {attr} && {comp}"
 
@@ -262,3 +330,4 @@ def compile_rules_to_cedar(rules: list[StructuredRule]) -> str:
     except ValueError as exc:
         raise CompileError(f"Compiler self-check failed: {exc}") from exc
     return cedar_text
+

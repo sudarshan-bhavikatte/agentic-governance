@@ -59,7 +59,8 @@ Rules:
 - `conditions`: list of typed comparisons on `context.<attribute>`:
   - `attribute`: snake_case identifier (e.g. "amount", "price", "risk_tier").
   - `operator`: one of "eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "not_contains", "between".
-  - `value`: number, string, boolean, or list (2 numbers for "between", list of scalars for "in"/"not_in").
+  - `value`: JSON number (NOT a string for numbers), string (for eq/neq/contains or ISO-8601 dates like "2026-01-01"), boolean, or list (2 values for "between", list of scalars for "in"/"not_in").
+  - `rhs_attribute` (optional): use instead of `value` when comparing two context fields (e.g. `{"attribute": "amount", "operator": "lte", "rhs_attribute": "max_limit"}`).
   - `join`: "and" (default) or "or".
 - `tests`: include both ALLOW and DENY test cases whose principal (`Agent::"..."`), action (`Action::"..."`), resource (`Tool::"..."`), and context keys match the rules.
 """

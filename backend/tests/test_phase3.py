@@ -451,3 +451,61 @@ def test_structured_rules_compile_multi_principal_and_decimal_conditions(tmp_pat
         assert act.json()["status"] == "ACTIVE"
 
 
+def test_compiler_handles_numeric_strings_iso_dates_and_rhs_attribute(tmp_path: Path) -> None:
+    structured_json = json.dumps(
+        {
+            "name": "Date and Amount Rules",
+            "rules": [
+                {
+                    "effect": "permit",
+                    "principals": ["GM"],
+                    "action": "book_room",
+                    "resource": "Reservation",
+                    "conditions": [
+                        {"attribute": "amount", "operator": "lt", "value": "500.00"},
+                        {"attribute": "check_in", "operator": "lt", "value": "2026-12-31"},
+                        {"attribute": "discount", "operator": "lte", "rhs_attribute": "amount"},
+                    ],
+                }
+            ],
+            "tests": [
+                {
+                    "description": "Valid booking before deadline",
+                    "principal": "GM",
+                    "action": "book_room",
+                    "resource": "Reservation",
+                    "context": {"amount": 300, "check_in": "2026-06-15", "discount": 50},
+                    "expected_verdict": "ALLOW",
+                },
+                {
+                    "description": "Booking after deadline denied",
+                    "principal": "GM",
+                    "action": "book_room",
+                    "resource": "Reservation",
+                    "context": {"amount": 300, "check_in": "2027-01-05", "discount": 50},
+                    "expected_verdict": "DENY",
+                },
+                {
+                    "description": "Discount exceeding amount denied",
+                    "principal": "GM",
+                    "action": "book_room",
+                    "resource": "Reservation",
+                    "context": {"amount": 100, "check_in": "2026-06-15", "discount": 150},
+                    "expected_verdict": "DENY",
+                },
+            ],
+        }
+    )
+
+    app = create_app(db_path=tmp_path / "dates.db", extractor=FakeExtractorClient(structured_json))
+    with TestClient(app) as client:
+        ext = client.post("/extract", json={"document_text": "GM can book rooms under $500 before 2026-12-31."})
+        assert ext.status_code == 201
+        pol = ext.json()["policy"]
+        ver = client.post(f"/policies/{pol['id']}/verify")
+        assert ver.status_code == 200
+        assert ver.json()["verified"] is True
+        assert ver.json()["tests_passed"] == 3
+
+
+
