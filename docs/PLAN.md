@@ -49,23 +49,23 @@ Build the deterministic authorization engine and policy store.
 
 **Done when:** `pytest` passes offline and `POST /validate` deterministically evaluates sample Cedar policies with sub-5ms local latency. *(Verified: 10/10 offline tests pass; local `/validate` p99 < 5ms.)*
 
-### Phase 2 — MCP Runtime Gateway + Demo Tool Server (`gateway/`, `demo-mcp/`)
+### Phase 2 — MCP Runtime Gateway + Demo Tool Server (`gateway/`, `demo-mcp/`) — DONE
 
 Enforce policies at the MCP protocol boundary and prove credential isolation.
 
-- [ ] Build `demo-mcp/`: a small upstream MCP server (`stdio`) exposing orders/refunds tools (`create_order`, `process_refund`, `delete_order`) that requires an upstream API key.
-- [ ] Build `gateway/` (TypeScript + `@modelcontextprotocol/sdk`):
+- [x] Build `demo-mcp/`: a small upstream MCP server (`stdio`) exposing orders/refunds tools (`create_order`, `process_refund`, `delete_order`) that requires an upstream API key.
+- [x] Build `gateway/` (TypeScript + `@modelcontextprotocol/sdk`):
   - Proxy `stdio` MCP traffic between any MCP client (Claude Code, Cursor, or test client) and `demo-mcp`. (Streamable HTTP optional later.)
   - Hold upstream tool API keys in gateway config/env so the agent never sees raw credentials.
   - Intercept every `tools/call`, map tool + arguments to `POST /validate`, forward only on `ALLOW`, and return a structured denial reason on `DENY`.
   - Fail closed by default for unmapped/ungoverned tools or backend unavailability.
   - Support a `shadow` mode flag that logs `DENY` verdicts while forwarding calls for safe rollout.
-- [ ] Write integration tests proving:
+- [x] Write integration tests proving:
   - Authorized calls (e.g., `create_order`, `process_refund` <= $500) succeed end-to-end.
   - Prompt-injected unauthorized calls (e.g., `process_refund` > $500, `delete_order`) are deterministically blocked before reaching `demo-mcp`.
   - Unmapped tools and API downtime fail closed.
 
-**Done when:** An unauthorized tool call never reaches `demo-mcp`, and the decision is recorded in `backend/` with matched policy IDs.
+**Done when:** An unauthorized tool call never reaches `demo-mcp`, and the decision is recorded in `backend/` with matched policy IDs. *(Verified: 6/6 E2E integration tests pass against live `backend/` + `gateway/` + `demo-mcp/`.)*
 
 ### Phase 3 — LLM Extraction & Pre-Activation Verification (`backend/`)
 
