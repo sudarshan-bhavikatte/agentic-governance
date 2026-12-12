@@ -165,3 +165,4 @@ def default_extractor_from_env() -> ExtractorClient | None:
     model = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini"
     base_url = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
     return OpenRouterExtractorClient(api_key=api_key, model=model, base_url=base_url)
+

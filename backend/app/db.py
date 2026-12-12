@@ -198,22 +198,26 @@ class Database:
                 row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
         return dict(row)
 
-    def activate_policy(self, policy_id: str) -> tuple[dict[str, Any], bool] | None:
-        """Atomically transition VERIFIED -> ACTIVE. Raises ValueError if still DRAFT."""
+    def activate_policy(
+        self, policy_id: str, *, expected_cedar_text: str | None = None
+    ) -> tuple[dict[str, Any], bool] | None:
+        """Atomically transition VERIFIED -> ACTIVE. Raises ValueError if DRAFT or changed."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
             if row is None:
                 return None
+            if expected_cedar_text is not None and row["cedar_text"] != expected_cedar_text:
+                raise ValueError("Policy cedar_text changed during activation; retry /verify.")
             if row["status"] == "DRAFT":
                 raise ValueError("Policy must be VERIFIED before activation. Call /verify first.")
             if row["status"] == "ACTIVE":
                 return dict(row), False
             now = _utc_now()
-            self._conn.execute(
-                "UPDATE policies SET status = 'ACTIVE', updated_at = ?, activated_at = ? WHERE id = ?",
-                (now, now, policy_id),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE policies SET status = 'ACTIVE', updated_at = ?, activated_at = ? WHERE id = ?",
+                    (now, now, policy_id),
+                )
             updated = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
         return dict(updated), True
 
@@ -260,6 +264,29 @@ class Database:
             "expected_verdict": row["expected_verdict"],
         }
 
+    def _insert_policy_test_locked(self, policy_id: str, test: dict[str, Any]) -> str:
+        test_id = _new_id("tst")
+        safe_ctx = _sanitize_json(test.get("context", {}))
+        self._conn.execute(
+            """
+            INSERT INTO policy_tests (
+                id, policy_id, description, principal, action, resource, context_json, expected_verdict
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                test_id,
+                policy_id,
+                test.get("description", ""),
+                test["principal"],
+                test["action"],
+                test["resource"],
+                json.dumps(safe_ctx, default=str, allow_nan=False),
+                test["expected_verdict"],
+            ),
+        )
+        return test_id
+
     def create_policy_with_tests(
         self,
         *,
@@ -272,35 +299,16 @@ class Database:
         now = _utc_now()
         policy_id = _new_id("pol")
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO policies (id, name, source_doc, cedar_text, status, created_at, updated_at, activated_at)
-                VALUES (?, ?, ?, ?, 'DRAFT', ?, ?, NULL)
-                """,
-                (policy_id, name, source_doc, cedar_text, now, now),
-            )
-            for test in tests:
-                test_id = _new_id("tst")
-                safe_ctx = _sanitize_json(test.get("context", {}))
+            with self._conn:
                 self._conn.execute(
                     """
-                    INSERT INTO policy_tests (
-                        id, policy_id, description, principal, action, resource, context_json, expected_verdict
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO policies (id, name, source_doc, cedar_text, status, created_at, updated_at, activated_at)
+                    VALUES (?, ?, ?, ?, 'DRAFT', ?, ?, NULL)
                     """,
-                    (
-                        test_id,
-                        policy_id,
-                        test.get("description", ""),
-                        test["principal"],
-                        test["action"],
-                        test["resource"],
-                        json.dumps(safe_ctx, default=str, allow_nan=False),
-                        test["expected_verdict"],
-                    ),
+                    (policy_id, name, source_doc, cedar_text, now, now),
                 )
-            self._conn.commit()
+                for test in tests:
+                    self._insert_policy_test_locked(policy_id, test)
             policy_row = self._conn.execute("SELECT * FROM policies WHERE id = ?", (policy_id,)).fetchone()
             test_rows = self._conn.execute(
                 "SELECT * FROM policy_tests WHERE policy_id = ? ORDER BY rowid ASC", (policy_id,)
@@ -318,23 +326,22 @@ class Database:
         context: dict[str, Any],
         expected_verdict: str,
     ) -> dict[str, Any] | None:
-        test_id = _new_id("tst")
-        safe_ctx = _sanitize_json(context)
-        ctx_json = json.dumps(safe_ctx, default=str, allow_nan=False)
         with self._lock:
             exists = self._conn.execute("SELECT 1 FROM policies WHERE id = ?", (policy_id,)).fetchone()
             if exists is None:
                 return None
-            self._conn.execute(
-                """
-                INSERT INTO policy_tests (
-                    id, policy_id, description, principal, action, resource, context_json, expected_verdict
+            with self._conn:
+                test_id = self._insert_policy_test_locked(
+                    policy_id,
+                    {
+                        "description": description,
+                        "principal": principal,
+                        "action": action,
+                        "resource": resource,
+                        "context": context,
+                        "expected_verdict": expected_verdict,
+                    },
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (test_id, policy_id, description, principal, action, resource, ctx_json, expected_verdict),
-            )
-            self._conn.commit()
             row = self._conn.execute("SELECT * FROM policy_tests WHERE id = ?", (test_id,)).fetchone()
         return self._row_to_policy_test(row)
 

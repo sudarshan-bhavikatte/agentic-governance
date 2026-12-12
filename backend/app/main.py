@@ -45,6 +45,9 @@ from app.models import (
 from app.verifier import verify_policy_candidate
 
 
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MiB
+
+
 async def _read_extract_input(request: Request) -> tuple[str | None, str]:
     """Read policy document text from JSON or multipart file upload (markdown/text/PDF)."""
     content_type = (request.headers.get("content-type") or "").lower()
@@ -54,12 +57,14 @@ async def _read_extract_input(request: Request) -> tuple[str | None, str]:
         name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
         upload = form.get("file")
         if isinstance(upload, UploadFile):
-            raw_bytes = await upload.read()
+            raw_bytes = await upload.read(MAX_UPLOAD_BYTES + 1)
+            if len(raw_bytes) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded policy document exceeds 5 MiB limit.")
             filename = (upload.filename or "").lower()
             is_pdf = filename.endswith(".pdf") or (upload.content_type or "").lower() == "application/pdf"
             if is_pdf:
                 try:
-                    return name, extract_text_from_pdf(raw_bytes)
+                    return name, await asyncio.to_thread(extract_text_from_pdf, raw_bytes)
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
@@ -225,41 +230,29 @@ def create_app(
             active_policies=active_policies,
         )
 
-        tests_run = len(report.test_results)
-        tests_passed = sum(1 for t in report.test_results if t.passed)
+        status = policy["status"]
+        if report.verified:
+            try:
+                updated = db.mark_verified_if_unchanged(policy_id, policy["cedar_text"])
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Policy not found.")
+            status = updated["status"]
 
-        if not report.verified:
-            return JSONResponse(
-                status_code=422,
-                content=VerifyResponse(
-                    policy_id=policy_id,
-                    verified=False,
-                    status=policy["status"],
-                    errors=report.errors,
-                    conflicts=report.conflicts,
-                    tests_run=tests_run,
-                    tests_passed=tests_passed,
-                    test_results=report.test_results,
-                ).model_dump(),
-            )
-
-        try:
-            updated = db.mark_verified_if_unchanged(policy_id, policy["cedar_text"])
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if updated is None:
-            raise HTTPException(status_code=404, detail="Policy not found.")
-
-        return VerifyResponse(
+        response = VerifyResponse(
             policy_id=policy_id,
-            verified=True,
-            status=updated["status"],
-            errors=[],
-            conflicts=[],
-            tests_run=tests_run,
-            tests_passed=tests_passed,
+            verified=report.verified,
+            status=status,
+            errors=report.errors,
+            conflicts=report.conflicts,
+            tests_run=len(report.test_results),
+            tests_passed=sum(1 for t in report.test_results if t.passed),
             test_results=report.test_results,
         )
+        if not report.verified:
+            return JSONResponse(status_code=422, content=response.model_dump())
+        return response
 
     @app.post("/policies/{policy_id}/activate", response_model=PolicyResponse)
     def activate_policy(policy_id: str) -> dict[str, Any]:
@@ -290,7 +283,7 @@ def create_app(
             )
 
         try:
-            result = db.activate_policy(policy_id)
+            result = db.activate_policy(policy_id, expected_cedar_text=policy["cedar_text"])
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if result is None:

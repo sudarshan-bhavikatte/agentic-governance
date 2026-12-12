@@ -180,8 +180,8 @@ def verify_policy_candidate(
             continue
         try:
             active_stmts.extend(_to_statements(active_id, parse_static_policies(active_cedar)))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            errors.append(f"Active policy '{active_id}' failed to parse during conflict check: {exc}")
 
     conflicts = _detect_conflicts(candidate_stmts, active_stmts)
 
@@ -222,3 +222,4 @@ def verify_policy_candidate(
         conflicts=conflicts,
         test_results=test_results,
     )
+
