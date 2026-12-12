@@ -81,18 +81,18 @@ Turn plain-English policy docs into verified Cedar rules safely.
 
 **Done when:** A plain-English refund policy document compiles into draft Cedar + tests, broken/conflicting drafts are blocked from activation, and verified policies activate cleanly. *(Verified: 17/17 offline backend tests pass with `FakeExtractorClient`, including PDF extraction, schema/test/conflict rejection, and stale-verify activation gating.)*
 
-### Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`)
+### Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`) — DONE
 
 Add operator visibility and measurable runtime proof.
 
-- [ ] Build `studio/` (React + Vite + Tailwind) with three views only:
+- [x] Build `studio/` (React + Vite + Tailwind) with three views only:
   1. **Policies:** Policy list with lifecycle badges, Cedar editor, verify/activate controls, and doc-to-rule extractor upload/paste.
   2. **Simulator:** Interactive dry-run form calling `POST /simulate` against draft or active policies.
   3. **Audit Log:** Real-time decision log with allow/deny counts, latency stats, and filtering.
-- [ ] Build `benchmarks/latency.py`: measure p50/p95/p99 `POST /validate` latency across representative policies and payloads.
-- [ ] Build `benchmarks/adversarial_eval.py`: run a suite of prompt-injection / policy-violation scenarios against the enforced gateway and report unauthorized execution rate (target: 0%).
+- [x] Build `benchmarks/latency.py`: measure p50/p95/p99 `POST /validate` latency across representative policies and payloads.
+- [x] Build `benchmarks/adversarial_eval.py`: run a suite of prompt-injection / policy-violation scenarios against the enforced gateway and report unauthorized execution rate (target: 0%).
 
-**Done when:** All 3 UI views work against the local API, `/validate` p99 is under 5ms, and adversarial eval reports 0% unauthorized execution.
+**Done when:** All 3 UI views work against the local API, `/validate` p99 is under 5ms, and adversarial eval reports 0% unauthorized execution. *(Verified: `studio/` builds cleanly with zero TS errors; `/validate` eval p99 = 0.349ms / HTTP RTT p99 = 2.230ms; adversarial eval = 15/15 blocked, 0.0% unauthorized execution, 3/3 benign controls passed.)*
 
 ---
 

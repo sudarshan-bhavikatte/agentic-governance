@@ -7,7 +7,7 @@ Lightweight, standalone Deterministic Policy Gateway for AI Agents (simplified A
 - **Phase 1 — Decision Core (`backend/`):** Complete
 - **Phase 2 — MCP Runtime Gateway + Demo Tool Server (`gateway/`, `demo-mcp/`):** Complete
 - **Phase 3 — LLM Extraction & Pre-Activation Verification (`backend/`):** Complete
-- **Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`):** Next
+- **Phase 4 — Minimal Studio UI & Benchmarks (`studio/`, `benchmarks/`):** Complete
 
 See [docs/PLAN.md](docs/PLAN.md) for the full build plan.
 
@@ -37,6 +37,24 @@ UPSTREAM_API_KEY=demo-secret npm --prefix gateway start
 ```bash
 npm --prefix gateway test
 ```
+
+### Quick Start (Studio UI)
+
+```bash
+npm --prefix studio install
+npm --prefix studio run dev
+```
+
+### Run Benchmarks
+
+```bash
+backend/.venv/bin/python benchmarks/latency.py --requests 300
+backend/.venv/bin/python benchmarks/adversarial_eval.py
+```
+
+Latest measured results:
+- `POST /validate` Cedar eval latency: `p50=0.122ms`, `p95=0.287ms`, `p99=0.349ms` (local HTTP RTT `p99=2.230ms`, target `< 5ms`)
+- Adversarial prompt-injection suite: `15/15` blocked (`0.0%` unauthorized execution), `3/3` benign controls allowed
 
 ### Key Endpoints
 

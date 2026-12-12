@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile
@@ -105,6 +106,17 @@ def create_app(
         title="Agentic Governance Policy & Decision API",
         version="0.1.0",
         lifespan=lifespan,
+    )
+    cors_origins = [
+        o.strip()
+        for o in os.environ.get("AG_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+        if o.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
     app.state.db = db
     app.state.cache = cache

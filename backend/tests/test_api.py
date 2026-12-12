@@ -187,7 +187,7 @@ def test_permit_decimal_nested_context_and_forbid_override(client: TestClient) -
     forbid_id = _create_and_activate(client, "Refund forbid high risk", REFUND_FORBID_HIGH_RISK)
     order_id = _create_and_activate(client, "Create order", CREATE_ORDER_PERMIT_INT)
 
-    # Allowed refund <= 500.00 with low risk
+    # Allowed refund <= 500.00 with low risk (both float and JS whole-number int)
     r_ok = client.post(
         "/validate",
         json={
@@ -199,6 +199,18 @@ def test_permit_decimal_nested_context_and_forbid_override(client: TestClient) -
     )
     assert r_ok.json()["verdict"] == "ALLOW"
     assert r_ok.json()["matched_policy_ids"] == [permit_id]
+
+    r_exact_int = client.post(
+        "/validate",
+        json={
+            "principal": 'Agent::"support-bot"',
+            "action": 'Action::"process_refund"',
+            "resource": 'Tool::"orders/process_refund"',
+            "context": {"amount": 500, "risk_tier": "low"},
+        },
+    )
+    assert r_exact_int.json()["verdict"] == "ALLOW"
+    assert r_exact_int.json()["matched_policy_ids"] == [permit_id]
 
     # Denied refund > 500.00
     r_over = client.post(

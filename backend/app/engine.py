@@ -18,9 +18,19 @@ _CEDAR_INT_MAX = (1 << 63) - 1
 _CEDAR_DEC_MIN = Decimal("-922337203685477.5808")
 _CEDAR_DEC_MAX = Decimal("922337203685477.5807")
 _CEDAR_DEC_QUANT = Decimal("0.0001")
+_DECIMAL_OPS = frozenset({"lessThan", "lessThanOrEqual", "greaterThan", "greaterThanOrEqual"})
 _EMPTY_POLICY_SET = cedarpy.PolicySet.from_json_str(
     json.dumps({"templates": {}, "staticPolicies": {}, "templateLinks": []})
 )
+
+
+@dataclass(frozen=True)
+class CompiledPolicySet:
+    policy_set: cedarpy.PolicySet
+    decimal_attrs: frozenset[str] = frozenset()
+
+
+_EMPTY_COMPILED = CompiledPolicySet(policy_set=_EMPTY_POLICY_SET, decimal_attrs=frozenset())
 
 
 @dataclass(frozen=True)
@@ -32,7 +42,12 @@ class EvaluationOutcome:
     errors: list[str] = field(default_factory=list)
 
     @classmethod
-    def deny(cls, latency_ms: float, errors: list[str], matched_policy_ids: list[str] | None = None) -> EvaluationOutcome:
+    def deny(
+        cls,
+        latency_ms: float,
+        errors: list[str],
+        matched_policy_ids: list[str] | None = None,
+    ) -> EvaluationOutcome:
         return cls(
             verdict="DENY",
             allowed=False,
@@ -59,18 +74,62 @@ def parse_static_policies(cedar_text: str) -> dict[str, Any]:
     return static_policies
 
 
-def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
+def _context_attr_name(node: Any) -> str | None:
+    if isinstance(node, dict) and "." in node:
+        dot = node["."]
+        if isinstance(dot, dict) and dot.get("left") == {"Var": "context"} and isinstance(dot.get("attr"), str):
+            return dot["attr"]
+    return None
+
+
+def _collect_decimal_attrs(node: Any, out: set[str]) -> None:
+    """Walk Cedar JSON AST to find context attributes compared as Cedar decimals."""
+    if isinstance(node, list):
+        for item in node:
+            _collect_decimal_attrs(item, out)
+        return
+    if not isinstance(node, dict):
+        return
+
+    for op in _DECIMAL_OPS:
+        if op in node and isinstance(node[op], list):
+            for arg in node[op]:
+                attr = _context_attr_name(arg)
+                if attr:
+                    out.add(attr)
+
+    for eq_op in ("==", "!="):
+        if eq_op in node and isinstance(node[eq_op], dict):
+            left = node[eq_op].get("left")
+            right = node[eq_op].get("right")
+            if isinstance(right, dict) and "decimal" in right:
+                attr = _context_attr_name(left)
+                if attr:
+                    out.add(attr)
+            if isinstance(left, dict) and "decimal" in left:
+                attr = _context_attr_name(right)
+                if attr:
+                    out.add(attr)
+
+    for val in node.values():
+        _collect_decimal_attrs(val, out)
+
+
+def compile_policy_set(policies: list[tuple[str, str]]) -> CompiledPolicySet:
     """Compile (policy_id, cedar_text) pairs into a single Cedar PolicySet.
 
     Each statement is keyed by its DB policy_id (or '<policy_id>#<idx>' for multi-statement
     policies) so Cedar diagnostics map directly back to stored policy IDs.
     """
     if not policies:
-        return _EMPTY_POLICY_SET
+        return _EMPTY_COMPILED
 
     merged_static: dict[str, Any] = {}
+    decimal_attrs: set[str] = set()
     for policy_id, cedar_text in policies:
         static_policies = parse_static_policies(cedar_text)
+        for stmt in static_policies.values():
+            _collect_decimal_attrs(stmt.get("conditions"), decimal_attrs)
         if len(static_policies) == 1:
             merged_static[policy_id] = next(iter(static_policies.values()))
         else:
@@ -78,26 +137,35 @@ def compile_policy_set(policies: list[tuple[str, str]]) -> cedarpy.PolicySet:
                 merged_static[f"{policy_id}#{idx}"] = stmt
 
     payload = {"templates": {}, "staticPolicies": merged_static, "templateLinks": []}
-    return cedarpy.PolicySet.from_json_str(json.dumps(payload))
+    return CompiledPolicySet(
+        policy_set=cedarpy.PolicySet.from_json_str(json.dumps(payload)),
+        decimal_attrs=frozenset(decimal_attrs),
+    )
 
 
-def _normalize_value(value: Any) -> Any:
+def _to_cedar_decimal(value: int | float) -> dict[str, Any]:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite float not allowed in Cedar context: {value}")
+    try:
+        dec = Decimal(str(value)).quantize(_CEDAR_DEC_QUANT, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid numeric value for Cedar decimal: {value}") from exc
+    if dec < _CEDAR_DEC_MIN or dec > _CEDAR_DEC_MAX:
+        raise ValueError(f"Value out of Cedar decimal range: {value}")
+    return {"__extn": {"fn": "decimal", "arg": format(dec, "f")}}
+
+
+def _normalize_value(value: Any, *, force_decimal: bool = False) -> Any:
     if isinstance(value, bool):
         return value
     if isinstance(value, int):
+        if force_decimal:
+            return _to_cedar_decimal(value)
         if value < _CEDAR_INT_MIN or value > _CEDAR_INT_MAX:
             raise ValueError(f"Integer out of Cedar 64-bit range: {value}")
         return value
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite float not allowed in Cedar context: {value}")
-        try:
-            dec = Decimal(str(value)).quantize(_CEDAR_DEC_QUANT, rounding=ROUND_HALF_UP)
-        except InvalidOperation as exc:
-            raise ValueError(f"Invalid float for Cedar decimal: {value}") from exc
-        if dec < _CEDAR_DEC_MIN or dec > _CEDAR_DEC_MAX:
-            raise ValueError(f"Float out of Cedar decimal range: {value}")
-        return {"__extn": {"fn": "decimal", "arg": format(dec, "f")}}
+        return _to_cedar_decimal(value)
     if isinstance(value, str):
         return value
     if isinstance(value, list):
@@ -109,11 +177,15 @@ def _normalize_value(value: Any) -> Any:
     raise ValueError(f"Unsupported Cedar context value type: {type(value).__name__}")
 
 
-def normalize_context(context: dict[str, Any]) -> dict[str, Any]:
+def normalize_context(
+    context: dict[str, Any],
+    *,
+    decimal_attrs: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """Normalize MCP tool arguments into Cedar-compatible context values.
 
     - bool -> bool
-    - int -> Cedar long (64-bit checked)
+    - int -> Cedar long (or Cedar decimal if referenced as decimal in compiled policies)
     - float -> Cedar decimal extension (4 decimal places)
     - str -> str
     - dict / list -> recursively normalized (None keys omitted from dicts)
@@ -126,7 +198,7 @@ def normalize_context(context: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Context keys must be strings.")
         if val is None:
             continue
-        normalized[key] = _normalize_value(val)
+        normalized[key] = _normalize_value(val, force_decimal=key in decimal_attrs)
     return normalized
 
 
@@ -135,7 +207,7 @@ def _extract_policy_ids(reasons: list[str]) -> list[str]:
 
 
 def evaluate_policy_set(
-    policy_set: cedarpy.PolicySet,
+    compiled: CompiledPolicySet,
     *,
     principal: Any,
     action: Any,
@@ -157,9 +229,9 @@ def evaluate_policy_set(
             "principal": principal,
             "action": action,
             "resource": resource,
-            "context": normalize_context(context),
+            "context": normalize_context(context, decimal_attrs=compiled.decimal_attrs),
         }
-        result = cedarpy.is_authorized(request, policy_set, [])
+        result = cedarpy.is_authorized(request, compiled.policy_set, [])
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         errors = list(result.diagnostics.errors)
@@ -184,14 +256,14 @@ class ActivePolicyCache:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._policy_set: cedarpy.PolicySet | None = None
+        self._compiled: CompiledPolicySet | None = None
 
     def invalidate(self) -> None:
         with self._lock:
-            self._policy_set = None
+            self._compiled = None
 
-    def get_or_compile(self, loader: Callable[[], list[tuple[str, str]]]) -> cedarpy.PolicySet:
+    def get_or_compile(self, loader: Callable[[], list[tuple[str, str]]]) -> CompiledPolicySet:
         with self._lock:
-            if self._policy_set is None:
-                self._policy_set = compile_policy_set(loader())
-            return self._policy_set
+            if self._compiled is None:
+                self._compiled = compile_policy_set(loader())
+            return self._compiled
